@@ -1,0 +1,8 @@
+# Secrets and local config — this repo is public, keep real values out
+.env
+.env.*
+*.local.gs
+.clasp.json
+
+# Node (tests/CI tooling)
+node_modules/
