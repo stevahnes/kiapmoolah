@@ -60,8 +60,19 @@ function doPost(e) {
     let base64Image = null;
     let mimeType = "image/jpeg";
 
-    // Handle /start command
-    if (textPrompt.trim().toLowerCase() === "/start") {
+    // Handle /start command (including /start@BotName and /start <payload>)
+    const commandMatch = textPrompt.trim().toLowerCase().match(/^\/(\w+)(?:@\w+)?(?:\s|$)/);
+    const command = commandMatch ? commandMatch[1] : "";
+
+    if (command && command !== "start") {
+      sendTelegramMessage(
+        chatId,
+        "⚠️ That command isn't supported yet. Send an expense like \"Kopi $1.50 DBS Visa\", or a PayNow screenshot."
+      );
+      return HtmlService.createHtmlOutput("OK");
+    }
+
+    if (command === "start") {
       const welcomeMsg =
         `👋 *Wah, spending again?*\n\n` +
         `Welcome to *Kiap Moolah*! I'm here to make sure your budget doesn't magically disappear.\n\n` +
@@ -123,17 +134,19 @@ function doPost(e) {
       return HtmlService.createHtmlOutput("OK");
     }
 
+    const normalizedAmount = parsed ? normalizeAmount(parsed.amount) : null;
+
     if (
       !parsed ||
-      typeof parsed.amount !== "number" ||
-      !Number.isFinite(parsed.amount) ||
-      parsed.amount <= 0 ||
-      !parsed.subcategory
+      normalizedAmount === null ||
+      !isValidSubcategory(parsed.subcategory)
     ) {
       Logger.log("Unparseable OpenAI result: " + JSON.stringify(parsed));
       sendTelegramMessage(chatId, "⚠️ Couldn't parse expense details. Please try again.");
       return HtmlService.createHtmlOutput("OK");
     }
+
+    parsed.amount = normalizedAmount;
 
     // Default optional fields
     parsed.merchant = parsed.merchant || "";
@@ -167,9 +180,9 @@ function doPost(e) {
         todayStr,
         parsed.subcategory,
         parsed.amount,
-        parsed.description,
+        sanitizeSheetCell(parsed.description),
         "Telegram Bot",
-        parsed.payment_method
+        sanitizeSheetCell(parsed.payment_method)
       ]);
 
       SpreadsheetApp.flush();
@@ -210,10 +223,16 @@ function handleCallbackQuery(callback) {
   const callbackId = callback.id;
   const chatId = callback.message.chat.id;
   const messageId = callback.message.message_id;
-  const actionData = callback.data;
+  const actionData = callback.data || "";
 
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+  if (!trackerSheet) {
+    Logger.log("Tracker tab not found: " + TRACKER_TAB);
+    answerCallbackQuery(callbackId, "⚠️ Tracker sheet not found.");
+    return;
+  }
 
   // 1. Confirm
   if (actionData.startsWith("confirm_")) {
@@ -228,7 +247,7 @@ function handleCallbackQuery(callback) {
   if (actionData.startsWith("mcc_")) {
     const rowNum = parseInt(actionData.split("_")[1], 10);
 
-    if (rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
+    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
       const subcat = trackerSheet.getRange(rowNum, 2).getValue();
       const amount = parseFloat(trackerSheet.getRange(rowNum, 3).getValue());
       const desc = trackerSheet.getRange(rowNum, 4).getValue();
@@ -266,7 +285,12 @@ function handleCallbackQuery(callback) {
 
     const newSubcat = actionData.substring(secondUnderscore + 1);
 
-    if (rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
+    if (!isValidSubcategory(newSubcat)) {
+      Logger.log("Rejected reclassify to unknown subcategory: " + newSubcat);
+      return;
+    }
+
+    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
       trackerSheet.getRange(rowNum, 2).setValue(newSubcat);
       SpreadsheetApp.flush();
 
@@ -297,7 +321,7 @@ function handleCallbackQuery(callback) {
   else if (actionData.startsWith("delete_")) {
     const rowNum = parseInt(actionData.split("_")[1], 10);
 
-    if (rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
+    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
       const itemDesc = trackerSheet.getRange(rowNum, 4).getValue();
       const amount = trackerSheet.getRange(rowNum, 3).getValue();
 
@@ -473,9 +497,49 @@ function escapeMd(s) {
   return String(s).replace(/([_*`\[])/g, "\\$1");
 }
 
+// Collapse newlines/extra whitespace so a value stays on one message line
+// (extractField below reads merchant/MCC back line by line).
+function singleLine(s) {
+  return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+}
+
+const VALID_SUBCATEGORIES = [
+  "Variable Monthly Needs",
+  "Variable Investments",
+  "Variable Monthly Wants"
+];
+
+function isValidSubcategory(subcategory) {
+  return VALID_SUBCATEGORIES.indexOf(subcategory) !== -1;
+}
+
+// Returns a positive amount rounded to cents, or null when unusable.
+// The cap is a sanity guard against parser misreads (e.g. a phone number
+// or balance read as the amount), not a budget limit.
+function normalizeAmount(value) {
+  const amount = Number(value);
+
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
+    return null;
+  }
+
+  const rounded = Math.round(amount * 100) / 100;
+
+  return rounded > 0 ? rounded : null;
+}
+
+// Neutralise spreadsheet formula injection: a cell starting with =, +, -
+// or @ would otherwise be evaluated as a formula by Sheets.
+function sanitizeSheetCell(value) {
+  const text = String(value == null ? "" : value);
+
+  return /^[=+\-@\t\r]/.test(text) ? "'" + text : text;
+}
+
 function extractField(text, label) {
+  const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const m = (text || "").match(
-    new RegExp(label + ": (.+)")
+    new RegExp("(?:^|\n)[^\n]*" + escapedLabel + ": ([^\n]+)")
   );
 
   return m ? m[1].trim() : "";
@@ -491,16 +555,23 @@ function buildLoggedMessage(
   paymentMethod
 ) {
   const stats = getSubcategoryStats(subcategory);
+  const safeAmount = Number.isFinite(Number(amount)) ? Number(amount) : 0;
+  const safeRemaining = Number.isFinite(Number(stats.remaining))
+    ? Number(stats.remaining)
+    : 0;
+  const safeMerchant = singleLine(merchant);
+  const safePaymentMethod = singleLine(paymentMethod);
+  const safeMccText = singleLine(mccText);
 
   return (
     `${header}\n\n` +
-    `📝 *Item:* ${escapeMd(description)}\n` +
-    (merchant ? `🏪 *Merchant:* ${escapeMd(merchant)}\n` : "") +
-    (paymentMethod ? `💳 *Payment Method:* ${escapeMd(paymentMethod)}\n` : "") +
-    (mccText ? `🔎 *MCC:* ${escapeMd(mccText)}\n` : "") +
+    `📝 *Item:* ${escapeMd(singleLine(description))}\n` +
+    (safeMerchant ? `🏪 *Merchant:* ${escapeMd(safeMerchant)}\n` : "") +
+    (safePaymentMethod ? `💳 *Payment Method:* ${escapeMd(safePaymentMethod)}\n` : "") +
+    (safeMccText ? `🔎 *MCC:* ${escapeMd(safeMccText)}\n` : "") +
     `🏷️ *Bucket:* ${subcategory}\n` +
-    `💰 *Amount:* $${amount.toFixed(2)}\n\n` +
-    `📊 *${subcategory} Remaining:* $${stats.remaining.toFixed(2)}\n` +
+    `💰 *Amount:* $${safeAmount.toFixed(2)}\n\n` +
+    `📊 *${subcategory} Remaining:* $${safeRemaining.toFixed(2)}\n` +
     stats.quotaText
   ).trim();
 }
@@ -511,6 +582,12 @@ function buildLoggedMessage(
 function getSubcategoryStats(subcategory) {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const dashboardSheet = ss.getSheetByName(DASHBOARD_TAB);
+
+  if (!dashboardSheet) {
+    Logger.log("Dashboard tab not found: " + DASHBOARD_TAB);
+    return { remaining: 0, quotaText: "" };
+  }
+
   const data = dashboardSheet.getDataRange().getValues();
 
   let remaining = 0;
@@ -526,7 +603,7 @@ function getSubcategoryStats(subcategory) {
 
   let quotaText = "";
 
-  if (quota !== "" && quota !== "—" && !isNaN(quota)) {
+  if (Number.isFinite(parseFloat(quota))) {
     const now = new Date();
 
     const totalDaysInMonth = new Date(
@@ -607,6 +684,7 @@ function sendDailySummary() {
     `💳 *Needs Remaining:* $${needsStats.remaining.toFixed(2)}\n` +
     (needsStats.quotaText ? `${needsStats.quotaText}\n\n` : "\n") +
     `🛍️ *Wants Remaining:* $${wantsStats.remaining.toFixed(2)}\n` +
+    (wantsStats.quotaText ? `${wantsStats.quotaText}\n` : "") +
     `🗓️ *Days Left in Month:* ${daysRemaining}\n\n` +
     `_Send a PayNow screenshot or text to log expenses today!_`;
 
