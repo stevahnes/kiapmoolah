@@ -23,6 +23,10 @@ vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
   buildKeyboard,
+  decideUpdateClaim,
+  fingerprintRow,
+  parseCallbackData,
+  validateParsedExpense,
   escapeMd,
   extractField,
   formatMccResults,
@@ -35,7 +39,11 @@ const {
 test("script parses and exposes its helpers", () => {
   for (const fn of [
     buildKeyboard,
+    decideUpdateClaim,
     escapeMd,
+    fingerprintRow,
+    parseCallbackData,
+    validateParsedExpense,
     extractField,
     formatMccResults,
     isValidSubcategory,
@@ -72,7 +80,10 @@ test("normalizeAmount rounds to cents and rejects unusable values", () => {
   assert.equal(normalizeAmount(1.5), 1.5);
   assert.equal(normalizeAmount(1.005), 1);
   assert.equal(normalizeAmount("12.30"), 12.3);
-  assert.equal(normalizeAmount(0), null);
+  assert.equal(normalizeAmount(0), 0); // explicit $0 charge is valid
+  assert.equal(normalizeAmount("0.00"), 0);
+  assert.equal(normalizeAmount(null), null);
+  assert.equal(normalizeAmount(""), null);
   assert.equal(normalizeAmount(-5), null);
   assert.equal(normalizeAmount(0.001), null);
   assert.equal(normalizeAmount(Number.NaN), null);
@@ -127,4 +138,57 @@ test("buildKeyboard embeds the row number and optional MCC button", () => {
 
   const withoutMcc = buildKeyboard(7, false);
   assert.equal(withoutMcc[0][0].callback_data, "reclass_7_Variable Monthly Needs");
+});
+
+test("validateParsedExpense logs $0 but clarifies unknown amounts", () => {
+  const zero = validateParsedExpense({ amount: 0, subcategory: "Variable Monthly Needs" });
+  assert.deepEqual({ ok: zero.ok, amount: zero.amount }, { ok: true, amount: 0 });
+
+  const unknown = validateParsedExpense({ amount: null, subcategory: "Variable Monthly Needs" });
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.message, /identify an amount/);
+
+  const badBucket = validateParsedExpense({ amount: 5, subcategory: "Needs" });
+  assert.equal(badBucket.ok, false);
+  assert.match(badBucket.message, /bucket/);
+});
+
+test("decideUpdateClaim dedupes retries but allows stale claims", () => {
+  const now = 1000000;
+  assert.equal(decideUpdateClaim("", now), "claim");
+  assert.equal(decideUpdateClaim(JSON.stringify({ state: "done", at: now }), now), "duplicate");
+  assert.equal(decideUpdateClaim(JSON.stringify({ state: "processing", at: now - 1000 }), now), "duplicate");
+  assert.equal(decideUpdateClaim(JSON.stringify({ state: "processing", at: now - 121000 }), now), "claim");
+  assert.equal(decideUpdateClaim("not json", now), "duplicate");
+});
+
+test("fingerprintRow is stable and changes with the expense", () => {
+  const a = fingerprintRow("2026-12-16", "Variable Monthly Needs", 1.5, "Kopi", "DBS Visa");
+  assert.equal(a, fingerprintRow("2026-12-16", "Variable Monthly Needs", "1.50", "Kopi", "DBS Visa"));
+  assert.notEqual(a, fingerprintRow("2026-12-16", "Variable Monthly Needs", 2.5, "Kopi", "DBS Visa"));
+  assert.match(a, /^[0-9a-f]{8}$/);
+});
+
+test("parseCallbackData handles fingerprinted and legacy buttons", () => {
+  assert.deepEqual(
+    { ...parseCallbackData("delete_7_abcd1234") },
+    { action: "delete", rowNum: 7, fingerprint: "abcd1234", subcategory: "" }
+  );
+  assert.deepEqual(
+    { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
+    { action: "reclass", rowNum: 7, fingerprint: "abcd1234", subcategory: "Variable Monthly Wants" }
+  );
+  assert.deepEqual(
+    { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
+    { action: "reclass", rowNum: 7, fingerprint: "", subcategory: "Variable Monthly Needs" }
+  );
+  assert.equal(parseCallbackData("delete_7_extra"), null);
+  assert.equal(parseCallbackData("nonsense"), null);
+});
+
+test("buildKeyboard embeds the fingerprint when given", () => {
+  const kb = buildKeyboard(7, true, "abcd1234");
+  assert.equal(kb[0][0].callback_data, "mcc_7_abcd1234");
+  assert.equal(kb[2][1].callback_data, "delete_7_abcd1234");
+  assert.ok(kb.flat().every((b) => b.callback_data.length <= 64));
 });
