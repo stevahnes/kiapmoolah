@@ -5,7 +5,7 @@ AI Telegram budget bot for Singapore spending. Send it an expense as text
 merchant, payment method and budget bucket with OpenAI, appends a row to a
 Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, confirm, undo, or look up the merchant's
-MCC. A daily 8am summary reports Needs/Wants remaining.
+MCC. A daily 8am summary reports Needs/Wants/Investments remaining. Commands: `/today`, `/summary`, `/undo`, `/help`.
 
 The whole bot is one Google Apps Script file: [`kiapmoolah.gs`](kiapmoolah.gs).
 There is no server to run; Telegram delivers messages to the Apps Script web
@@ -67,8 +67,8 @@ where they are, or update `getSubcategoryStats` to match.
    web app URL into `WEBAPP_URL` and redeploy.
 5. Run `setTelegramWebhook()` once from the editor to register the webhook.
 6. Run `setupDailyTrigger()` once to install the 8am summary trigger.
-7. Set the Apps Script project timezone to Asia/Singapore; dates, quota math
-   and the summary trigger all follow the script timezone.
+7. Dates, quota math and the summary trigger are pinned to Asia/Singapore
+   in code (`TIME_ZONE`); the project timezone no longer matters.
 8. Send `/start` to the bot, then a test expense, and check the sheet.
 
 ## Security notes
@@ -102,7 +102,7 @@ deploying to the live one.
 ## Known limitations
 
 See [issue #1](https://github.com/stevahnes/kiapmoolah/issues/1) for the
-full audit. The short version: no webhook idempotency yet (Telegram retries
-can duplicate a row), buttons address rows by position (manual sheet edits
-can make an old button act on the wrong row), merchant/MCC are not stored in
-the sheet, and only `/start` is implemented as a command.
+full audit. Remaining structural item: buttons still address rows by
+position (mitigated by a row fingerprint that refuses to act on a shifted
+row), and merchant/MCC are not stored in the sheet. Both need new sheet
+columns, tracked in issue #1 as H2.

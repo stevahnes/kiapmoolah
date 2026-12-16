@@ -31,7 +31,10 @@ const {
   fingerprintRow,
   parseCallbackData,
   validateParsedExpense,
-  escapeMd,
+  escapeHtml,
+  findDashboardColumns,
+  formatMoney,
+  monthMath,
   extractField,
   formatMccResults,
   isValidSubcategory,
@@ -44,7 +47,10 @@ test("script parses and exposes its helpers", () => {
   for (const fn of [
     buildKeyboard,
     decideUpdateClaim,
-    escapeMd,
+    escapeHtml,
+  findDashboardColumns,
+  formatMoney,
+  monthMath,
     fingerprintRow,
     parseCallbackData,
     validateParsedExpense,
@@ -59,10 +65,31 @@ test("script parses and exposes its helpers", () => {
   }
 });
 
-test("escapeMd escapes legacy Markdown metacharacters", () => {
-  assert.equal(escapeMd("a_b*c`d[e"), "a\\_b\\*c\\`d\\[e");
-  assert.equal(escapeMd("plain text"), "plain text");
-  assert.equal(escapeMd(42), "42");
+test("escapeHtml escapes HTML metacharacters only", () => {
+  assert.equal(escapeHtml("a<b>&c_d*e"), "a&lt;b&gt;&amp;c_d*e");
+  assert.equal(escapeHtml(null), "");
+});
+
+test("formatMoney adds separators and handles negatives", () => {
+  assert.equal(formatMoney(1234.5), "$1,234.50");
+  assert.equal(formatMoney(0), "$0.00");
+  assert.equal(formatMoney(-12.3), "-$12.30");
+});
+
+test("monthMath computes days left in month", () => {
+  assert.deepEqual({ ...monthMath("2026-12-16") }, { totalDays: 31, daysLeft: 16 });
+  assert.deepEqual({ ...monthMath("2026-02-28") }, { totalDays: 28, daysLeft: 1 });
+});
+
+test("findDashboardColumns prefers headers, falls back to positional", () => {
+  assert.deepEqual(
+    { ...findDashboardColumns([["Bucket", "Remaining", "Quota"]]) },
+    { subcategory: 0, remaining: 1, quota: 2 }
+  );
+  assert.deepEqual(
+    { ...findDashboardColumns([["x", "y"]]) },
+    { subcategory: 1, remaining: 4, quota: 5 }
+  );
 });
 
 test("singleLine collapses whitespace and newlines", () => {

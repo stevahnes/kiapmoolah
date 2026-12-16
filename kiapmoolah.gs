@@ -27,6 +27,7 @@ const MCC_API_URL = "YOUR_MCC_CHECKER_SERVICE_URL";
 const COL = { DATE: 1, SUBCATEGORY: 2, AMOUNT: 3, DESCRIPTION: 4, SOURCE: 5, PAYMENT_METHOD: 6 };
 const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
 const UPDATE_PROCESSING_STALE_MS = 120000;
+const TIME_ZONE = "Asia/Singapore";
 
 function doPost(e) {
   let claimKey = "";
@@ -150,21 +151,41 @@ function handleTelegramUpdate_(data) {
     const commandMatch = textPrompt.trim().toLowerCase().match(/^\/(\w+)(?:@\w+)?(?:\s|$)/);
     const command = commandMatch ? commandMatch[1] : "";
 
+    if (command === "help") {
+      sendTelegramMessage(chatId, buildHelpMessage());
+      return;
+    }
+
+    if (command === "today") {
+      sendTelegramMessage(chatId, buildTodayMessage());
+      return;
+    }
+
+    if (command === "summary") {
+      sendTelegramMessage(chatId, buildDailySummaryMessage());
+      return;
+    }
+
+    if (command === "undo") {
+      sendTelegramMessage(chatId, undoLastExpense());
+      return;
+    }
+
     if (command && command !== "start") {
       sendTelegramMessage(
         chatId,
-        "⚠️ That command isn't supported yet. Send an expense like \"Kopi $1.50 DBS Visa\", or a PayNow screenshot."
+        "⚠️ That command isn't supported yet. Try /help, /today, /summary or /undo."
       );
       return;
     }
 
     if (command === "start") {
       const welcomeMsg =
-        `👋 *Wah, spending again?*\n\n` +
-        `Welcome to *Kiap Moolah*! I'm here to make sure your budget doesn't magically disappear.\n\n` +
-        `👇 *How to log an expense:*\n` +
-        `1️⃣ *Text me:* "Kopi $1.50 DBS Visa"\n` +
-        `2️⃣ *Snap a pic:* Send any PayNow or bank screenshot.\n\n` +
+        `<b>👋 Wah, spending again?</b>\n\n` +
+        `Welcome to <b>Kiap Moolah</b>! I'm here to make sure your budget doesn't magically disappear.\n\n` +
+        `👇 <b>How to log an expense:</b>\n` +
+        `1️⃣ <b>Text me:</b> "Kopi $1.50 DBS Visa"\n` +
+        `2️⃣ <b>Snap a pic:</b> Send any PayNow or bank screenshot.\n\n` +
         `I'll do the math and let you know your daily quota. Try sending your first expense now!`;
 
       sendTelegramMessage(chatId, welcomeMsg);
@@ -228,7 +249,7 @@ function handleTelegramUpdate_(data) {
     }
 
     const todayForValidation = Utilities.formatDate(
-      new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd"
+      new Date(), TIME_ZONE, "yyyy-MM-dd"
     );
     const validation = validateParsedExpense(parsed, todayForValidation);
 
@@ -294,8 +315,8 @@ function handleTelegramUpdate_(data) {
 
     const replyMsg = buildLoggedMessage(
       validation.warning
-        ? "✅ *Logged Expense!*\n" + validation.warning
-        : "✅ *Logged Expense!*",
+        ? "<b>✅ Logged Expense!</b>\n" + validation.warning
+        : "<b>✅ Logged Expense!</b>",
       parsed.description,
       parsed.subcategory,
       parsed.amount,
@@ -369,7 +390,7 @@ function handleCallbackQuery(callback) {
       const values = trackerSheet.getRange(rowNum, 1, 1, 6).getValues()[0];
       snapshot = {
         date: values[COL.DATE - 1] instanceof Date
-          ? Utilities.formatDate(values[COL.DATE - 1], Session.getScriptTimeZone(), "yyyy-MM-dd")
+          ? Utilities.formatDate(values[COL.DATE - 1], TIME_ZONE, "yyyy-MM-dd")
           : String(values[COL.DATE - 1]).trim(),
         subcategory: values[COL.SUBCATEGORY - 1],
         amount: parseFloat(values[COL.AMOUNT - 1]),
@@ -404,7 +425,7 @@ function handleCallbackQuery(callback) {
     editTelegramMessage(
       chatId,
       messageId,
-      "⚠️ *That row has changed* since this message was sent, so I didn't touch it. Check the sheet directly."
+      "<b>⚠️ That row has changed</b> since this message was sent, so I didn't touch it. Check the sheet directly."
     );
     removeInlineKeyboard(chatId, messageId);
     return;
@@ -416,7 +437,7 @@ function handleCallbackQuery(callback) {
   if (parsedAction.action === "mcc") {
     const mccText = formatMccResults(lookupMcc(merchant || snapshot.description));
     const updatedMsg = buildLoggedMessage(
-      "✅ *Logged Expense!*", snapshot.description, snapshot.subcategory,
+      "<b>✅ Logged Expense!</b>", snapshot.description, snapshot.subcategory,
       snapshot.amount, merchant, mccText, snapshot.paymentMethod
     );
     editTelegramMessage(
@@ -425,7 +446,7 @@ function handleCallbackQuery(callback) {
     );
   } else if (parsedAction.action === "reclass") {
     const updatedMsg = buildLoggedMessage(
-      "✏️ *Reclassified & Locked!*", snapshot.description, snapshot.subcategory,
+      "<b>✏️ Reclassified &amp; Locked!</b>", snapshot.description, snapshot.subcategory,
       snapshot.amount, merchant, extractField(msgText, "MCC"), snapshot.paymentMethod
     );
     editTelegramMessage(chatId, messageId, updatedMsg);
@@ -434,7 +455,7 @@ function handleCallbackQuery(callback) {
     editTelegramMessage(
       chatId,
       messageId,
-      `🗑️ *Deleted!* Removed *$${Number(snapshot.amount).toFixed(2)}* (${escapeMd(snapshot.description)}) from your tracker.`
+      `<b>🗑️ Deleted!</b> Removed <b>${formatMoney(snapshot.amount)}</b> (${escapeHtml(snapshot.description)}) from your tracker.`
     );
     removeInlineKeyboard(chatId, messageId);
   }
@@ -734,8 +755,22 @@ function formatMccResults(results) {
 // ==============================================================================
 // 5. MESSAGE / TEXT HELPERS
 // ==============================================================================
-function escapeMd(s) {
-  return String(s).replace(/([_*`\[])/g, "\\$1");
+// HTML parse mode: only &, < and > need escaping, far more predictable
+// than legacy Markdown for merchant/description text.
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatMoney(value) {
+  const amount = Number(value) || 0;
+  const sign = amount < 0 ? "-" : "";
+  const parts = Math.abs(amount).toFixed(2).split(".");
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+  return sign + "$" + parts.join(".");
 }
 
 // Collapse newlines/extra whitespace so a value stays on one message line
@@ -908,13 +943,14 @@ function buildLoggedMessage(
 
   return (
     `${header}\n\n` +
-    `📝 *Item:* ${escapeMd(singleLine(description))}\n` +
-    (safeMerchant ? `🏪 *Merchant:* ${escapeMd(safeMerchant)}\n` : "") +
-    (safePaymentMethod ? `💳 *Payment Method:* ${escapeMd(safePaymentMethod)}\n` : "") +
-    (safeMccText ? `🔎 *MCC:* ${escapeMd(safeMccText)}\n` : "") +
-    `🏷️ *Bucket:* ${subcategory}\n` +
-    `💰 *Amount:* $${safeAmount.toFixed(2)}\n\n` +
-    `📊 *${subcategory} Remaining:* $${safeRemaining.toFixed(2)}\n` +
+    `📝 <b>Item:</b> ${escapeHtml(singleLine(description))}\n` +
+    (safeMerchant ? `🏪 <b>Merchant:</b> ${escapeHtml(safeMerchant)}\n` : "") +
+    (safePaymentMethod ? `💳 <b>Payment Method:</b> ${escapeHtml(safePaymentMethod)}\n` : "") +
+    (safeMccText ? `🔎 <b>MCC:</b> ${escapeHtml(safeMccText)}\n` : "") +
+    `🏷️ <b>Bucket:</b> ${escapeHtml(subcategory)}\n` +
+    `💰 <b>Amount:</b> ${formatMoney(safeAmount)}\n\n` +
+    `📊 <b>${escapeHtml(subcategory)} Remaining:</b> ${formatMoney(safeRemaining)}` +
+    (safeRemaining < 0 ? " (over budget)" : "") + `\n` +
     stats.quotaText
   ).trim();
 }
@@ -922,6 +958,38 @@ function buildLoggedMessage(
 // ==============================================================================
 // 6. SHEET STATS HELPER
 // ==============================================================================
+function todaySg() {
+  return Utilities.formatDate(new Date(), TIME_ZONE, "yyyy-MM-dd");
+}
+
+// Pure month math from a yyyy-MM-dd date, so quota pacing follows
+// Asia/Singapore regardless of the Apps Script project timezone.
+function monthMath(todayStr) {
+  const parts = todayStr.split("-").map(Number);
+  const totalDays = new Date(Date.UTC(parts[0], parts[1], 0)).getUTCDate();
+
+  return { totalDays: totalDays, daysLeft: totalDays - parts[2] + 1 };
+}
+
+// Dashboard columns: prefer recognisable headers in the first rows,
+// fall back to the documented positional layout (B bucket, E remaining,
+// F quota). Pure and unit-tested.
+function findDashboardColumns(data) {
+  const columns = { subcategory: 1, remaining: 4, quota: 5 };
+
+  for (let r = 0; r < Math.min(data.length, 5); r++) {
+    data[r].forEach((cell, c) => {
+      const header = String(cell || "").trim().toLowerCase();
+
+      if (/bucket|subcategory|category/.test(header)) columns.subcategory = c;
+      if (/remaining|balance|left/.test(header)) columns.remaining = c;
+      if (/quota|budget|allocated/.test(header)) columns.quota = c;
+    });
+  }
+
+  return columns;
+}
+
 function getSubcategoryStats(subcategory) {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const dashboardSheet = ss.getSheetByName(DASHBOARD_TAB);
@@ -932,14 +1000,15 @@ function getSubcategoryStats(subcategory) {
   }
 
   const data = dashboardSheet.getDataRange().getValues();
+  const columns = findDashboardColumns(data);
 
   let remaining = 0;
   let quota = "—";
 
-  for (let i = 1; i < data.length; i++) {
-    if (data[i][1] === subcategory) {
-      remaining = parseFloat(data[i][4]) || 0;
-      quota = data[i][5];
+  for (let i = 0; i < data.length; i++) {
+    if (data[i][columns.subcategory] === subcategory) {
+      remaining = parseFloat(data[i][columns.remaining]) || 0;
+      quota = data[i][columns.quota];
       break;
     }
   }
@@ -947,93 +1016,126 @@ function getSubcategoryStats(subcategory) {
   let quotaText = "";
 
   if (Number.isFinite(parseFloat(quota))) {
-    const now = new Date();
-
-    const totalDaysInMonth = new Date(
-      now.getFullYear(),
-      now.getMonth() + 1,
-      0
-    ).getDate();
-
-    const daysLeft = totalDaysInMonth - now.getDate() + 1;
-
+    const daysLeft = monthMath(todaySg()).daysLeft;
     const spentToday = getSpentToday(ss, subcategory);
-
     const dailyRate = (remaining + spentToday) / daysLeft;
     const quotaLeft = dailyRate - spentToday;
 
     quotaText =
-      `🎯 *Daily Quota Left:* $${quotaLeft.toFixed(2)} ` +
-      `(of $${dailyRate.toFixed(2)}/day)`;
+      `🎯 <b>Daily Quota Left:</b> ${formatMoney(quotaLeft)} ` +
+      `(of ${formatMoney(dailyRate)}/day)` +
+      (quotaLeft < 0 ? " — over today's pace" : "");
   }
 
-  return {
-    remaining: remaining,
-    quotaText: quotaText
-  };
+  return { remaining: remaining, quotaText: quotaText };
 }
 
 // Sum of today's tracker rows for a subcategory
 function getSpentToday(ss, subcategory) {
+  return getTodayTotals(ss)[subcategory] || 0;
+}
+
+function getTodayTotals(ss) {
+  const totals = {};
+  VALID_SUBCATEGORIES.forEach(name => { totals[name] = 0; });
+
   const sheet = ss.getSheetByName(TRACKER_TAB);
-  const lastRow = sheet.getLastRow();
 
-  if (lastRow < 2) return 0;
+  if (!sheet || sheet.getLastRow() < 2) return totals;
 
-  const tz = Session.getScriptTimeZone();
-
-  const todayStr = Utilities.formatDate(
-    new Date(),
-    tz,
-    "yyyy-MM-dd"
-  );
-
-  const rows = sheet.getRange(2, 1, lastRow - 1, 3).getValues();
-
-  let total = 0;
+  const todayStr = todaySg();
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
 
   rows.forEach(r => {
     const rowDate = r[0] instanceof Date
-      ? Utilities.formatDate(r[0], tz, "yyyy-MM-dd")
+      ? Utilities.formatDate(r[0], TIME_ZONE, "yyyy-MM-dd")
       : String(r[0]).trim();
 
-    if (rowDate === todayStr && r[1] === subcategory) {
-      total += parseFloat(r[2]) || 0;
+    if (rowDate === todayStr && totals.hasOwnProperty(r[1])) {
+      totals[r[1]] += parseFloat(r[2]) || 0;
     }
   });
 
-  return total;
+  return totals;
 }
 
 // ==============================================================================
-// 7. DAILY MORNING SUMMARY TRIGGER (8:00 AM)
+// 7. COMMANDS + DAILY MORNING SUMMARY (8:00 AM)
 // ==============================================================================
-function sendDailySummary() {
+function buildHelpMessage() {
+  return (
+    "<b>Kiap Moolah commands</b>\n\n" +
+    "Send an expense as text (\"Kopi $1.50 DBS Visa\") or a PayNow/bank screenshot to log it.\n\n" +
+    "/today — today's spending by bucket\n" +
+    "/summary — remaining budget and daily quota\n" +
+    "/undo — delete the last logged expense\n" +
+    "/help — this message"
+  );
+}
+
+function buildTodayMessage() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const totals = getTodayTotals(ss);
+  const lines = VALID_SUBCATEGORIES.map(name =>
+    `• ${escapeHtml(name.replace("Variable Monthly ", "").replace("Variable ", ""))}: <b>${formatMoney(totals[name])}</b>`
+  );
+  const total = VALID_SUBCATEGORIES.reduce((sum, name) => sum + totals[name], 0);
+
+  return `<b>Today's spending</b>\n\n${lines.join("\n")}\n\nTotal: <b>${formatMoney(total)}</b>`;
+}
+
+function buildDailySummaryMessage() {
   const needsStats = getSubcategoryStats("Variable Monthly Needs");
   const wantsStats = getSubcategoryStats("Variable Monthly Wants");
+  const investmentsStats = getSubcategoryStats("Variable Investments");
+  const daysRemaining = monthMath(todaySg()).daysLeft;
 
-  const today = new Date();
-
-  const totalDaysInMonth = new Date(
-    today.getFullYear(),
-    today.getMonth() + 1,
-    0
-  ).getDate();
-
-  const daysRemaining = totalDaysInMonth - today.getDate() + 1;
-
-  const message =
-    `☀️ *Good Morning! Daily Budget Status*\n\n` +
-    `💳 *Needs Remaining:* $${needsStats.remaining.toFixed(2)}\n` +
+  return (
+    `☀️ <b>Good Morning! Daily Budget Status</b>\n\n` +
+    `💳 <b>Needs Remaining:</b> ${formatMoney(needsStats.remaining)}${needsStats.remaining < 0 ? " (over budget)" : ""}\n` +
     (needsStats.quotaText ? `${needsStats.quotaText}\n\n` : "\n") +
-    `🛍️ *Wants Remaining:* $${wantsStats.remaining.toFixed(2)}\n` +
+    `🛍️ <b>Wants Remaining:</b> ${formatMoney(wantsStats.remaining)}${wantsStats.remaining < 0 ? " (over budget)" : ""}\n` +
     (wantsStats.quotaText ? `${wantsStats.quotaText}\n` : "") +
-    `🗓️ *Days Left in Month:* ${daysRemaining}\n\n` +
-    `_Send a PayNow screenshot or text to log expenses today!_`;
+    `📈 <b>Investments Remaining:</b> ${formatMoney(investmentsStats.remaining)}\n` +
+    `🗓️ <b>Days Left in Month:</b> ${daysRemaining}\n\n` +
+    `<i>Send a PayNow screenshot or text to log expenses today!</i>`
+  );
+}
+
+function sendDailySummary() {
+  const message = buildDailySummaryMessage();
 
   ALLOWED_CHAT_IDS.forEach(chatId => {
     sendTelegramMessage(chatId, message);
   });
+}
+
+// Deletes the last tracker row when it was logged by this bot.
+function undoLastExpense() {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!sheet || sheet.getLastRow() < 2) return "⚠️ Nothing to undo.";
+
+    const rowNum = sheet.getLastRow();
+    const values = sheet.getRange(rowNum, 1, 1, 6).getValues()[0];
+
+    if (values[COL.SOURCE - 1] !== "Telegram Bot") {
+      return "⚠️ The last row wasn't logged by me, so I left it alone.";
+    }
+
+    sheet.deleteRow(rowNum);
+    SpreadsheetApp.flush();
+
+    return `<b>🗑️ Undone!</b> Removed <b>${formatMoney(values[COL.AMOUNT - 1])}</b> (${escapeHtml(values[COL.DESCRIPTION - 1])}).`;
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
 }
 
 // ==============================================================================
@@ -1062,102 +1164,86 @@ function buildKeyboard(rowNumber, includeMcc, fingerprint) {
   return keyboard;
 }
 
-function sendTelegramWithButtons(chatId, text, rowNumber, fingerprint) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-
-  const payload = {
-    chat_id: chatId,
-    text: text,
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: buildKeyboard(rowNumber, true, fingerprint)
-    }
-  };
-
-  const res = UrlFetchApp.fetch(url, {
+// One Telegram API helper: HTML parse mode, uniform error logging, and
+// a single retry honouring Telegram's 429 retry_after (capped).
+function telegramApi_(method, payload) {
+  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`;
+  const options = {
     method: "post",
     contentType: "application/json",
     payload: JSON.stringify(payload),
     muteHttpExceptions: true
-  });
+  };
+
+  let res = UrlFetchApp.fetch(url, options);
+
+  if (res.getResponseCode() === 429) {
+    let retryAfter = 1;
+
+    try {
+      retryAfter = JSON.parse(res.getContentText()).parameters.retry_after || 1;
+    } catch (ignored) {}
+
+    Utilities.sleep(Math.min(retryAfter, 10) * 1000);
+    res = UrlFetchApp.fetch(url, options);
+  }
 
   if (res.getResponseCode() !== 200) {
-    Logger.log("sendMessage failed: " + res.getContentText());
+    Logger.log(method + " failed: HTTP " + res.getResponseCode() +
+      " " + res.getContentText().substring(0, 300));
+    return null;
+  }
+
+  try {
+    return JSON.parse(res.getContentText());
+  } catch (ignored) {
+    return null;
   }
 }
 
-function editTelegramMessage(chatId, messageId, text, keyboard) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText`;
+function sendTelegramWithButtons(chatId, text, rowNumber, fingerprint) {
+  telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: buildKeyboard(rowNumber, true, fingerprint) }
+  });
+}
 
+function editTelegramMessage(chatId, messageId, text, keyboard) {
   const payload = {
     chat_id: chatId,
     message_id: messageId,
     text: text,
-    parse_mode: "Markdown"
+    parse_mode: "HTML"
   };
 
-  if (keyboard) {
-    payload.reply_markup = {
-      inline_keyboard: keyboard
-    };
-  }
+  if (keyboard) payload.reply_markup = { inline_keyboard: keyboard };
 
-  const res = UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  });
-
-  if (res.getResponseCode() !== 200) {
-    Logger.log("editMessageText failed: " + res.getContentText());
-  }
+  telegramApi_("editMessageText", payload);
 }
 
 function removeInlineKeyboard(chatId, messageId) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageReplyMarkup`;
-
-  UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify({
-      chat_id: chatId,
-      message_id: messageId,
-      reply_markup: { inline_keyboard: [] }
-    }),
-    muteHttpExceptions: true
+  telegramApi_("editMessageReplyMarkup", {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: { inline_keyboard: [] }
   });
 }
 
 function answerCallbackQuery(callbackId, text = "") {
-  const payload = {
-    callback_query_id: callbackId
-  };
+  const payload = { callback_query_id: callbackId };
 
   if (text) payload.text = text;
 
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery`;
-
-  UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  });
+  telegramApi_("answerCallbackQuery", payload);
 }
 
 function sendTelegramMessage(chatId, text) {
-  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-
-  UrlFetchApp.fetch(url, {
-    method: "post",
-    contentType: "application/json",
-    payload: JSON.stringify({
-      chat_id: chatId,
-      text: text,
-      parse_mode: "Markdown"
-    }),
-    muteHttpExceptions: true
+  telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML"
   });
 }
 
@@ -1168,11 +1254,13 @@ function setTelegramWebhook() {
   const callbackUrl =
     `${WEBAPP_URL}?secret=${encodeURIComponent(WEBHOOK_SECRET)}`;
 
-  const response = UrlFetchApp.fetch(
-    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook?url=${encodeURIComponent(callbackUrl)}`
-  );
+  const result = telegramApi_("setWebhook", {
+    url: callbackUrl,
+    allowed_updates: ["message", "callback_query"],
+    drop_pending_updates: false
+  });
 
-  Logger.log(response.getContentText());
+  Logger.log("setWebhook: " + JSON.stringify(result));
 }
 
 function setupDailyTrigger() {
@@ -1186,5 +1274,6 @@ function setupDailyTrigger() {
     .timeBased()
     .everyDays(1)
     .atHour(8)
+    .inTimezone(TIME_ZONE)
     .create();
 }
