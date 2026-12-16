@@ -22,7 +22,16 @@ const MCC_API_URL = "YOUR_MCC_CHECKER_SERVICE_URL";
 // ==============================================================================
 // 1. MAIN TELEGRAM WEBHOOK HANDLER
 // ==============================================================================
+// Tracker columns (existing layout, unchanged): A date, B subcategory,
+// C amount, D description, E source, F payment method.
+const COL = { DATE: 1, SUBCATEGORY: 2, AMOUNT: 3, DESCRIPTION: 4, SOURCE: 5, PAYMENT_METHOD: 6 };
+const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
+const UPDATE_PROCESSING_STALE_MS = 120000;
+
 function doPost(e) {
+  let claimKey = "";
+  let chatIdForError = null;
+
   try {
     const suppliedSecret = e.parameter && e.parameter.secret;
 
@@ -32,28 +41,105 @@ function doPost(e) {
     }
 
     const data = JSON.parse(e.postData.contents);
+    const rawChatId = data.callback_query && data.callback_query.message
+      ? data.callback_query.message.chat.id
+      : data.message && data.message.chat
+        ? data.message.chat.id
+        : null;
 
+    if (rawChatId !== null && ALLOWED_CHAT_IDS.indexOf(rawChatId.toString()) !== -1) {
+      chatIdForError = rawChatId;
+    }
+
+    // H1: Telegram redelivers updates when Apps Script is slow or errors.
+    // Claim each update_id in CacheService so a retry cannot log twice or
+    // repeat a destructive button tap. No sheet schema change needed.
+    if (data.update_id !== undefined && data.update_id !== null) {
+      claimKey = "upd_" + data.update_id;
+      const cache = CacheService.getScriptCache();
+      const existing = cache.get(claimKey);
+
+      if (decideUpdateClaim(existing, Date.now()) === "duplicate") {
+        Logger.log("Ignored duplicate Telegram update " + data.update_id);
+        return HtmlService.createHtmlOutput("OK");
+      }
+
+      cache.put(
+        claimKey,
+        JSON.stringify({ state: "processing", at: Date.now() }),
+        UPDATE_CLAIM_TTL_SECONDS
+      );
+    }
+
+    handleTelegramUpdate_(data);
+
+    if (claimKey) {
+      CacheService.getScriptCache().put(
+        claimKey,
+        JSON.stringify({ state: "done", at: Date.now() }),
+        UPDATE_CLAIM_TTL_SECONDS
+      );
+    }
+  } catch (err) {
+    Logger.log("Error in doPost: " + err.toString() + "\n" + (err.stack || ""));
+
+    // Release the claim so a genuine Telegram retry can succeed.
+    if (claimKey) {
+      try { CacheService.getScriptCache().remove(claimKey); } catch (ignored) {}
+    }
+
+    if (chatIdForError !== null) {
+      try {
+        sendTelegramMessage(chatIdForError, "⚠️ Something went wrong handling that. Please try again.");
+      } catch (ignored) {}
+    }
+  }
+
+  return HtmlService.createHtmlOutput("OK");
+}
+
+// Pure claim decision, unit-tested: a fresh "processing" claim or any
+// "done" claim means duplicate; a stale processing claim may be retried.
+function decideUpdateClaim(existing, nowMs) {
+  if (!existing) return "claim";
+
+  try {
+    const parsed = JSON.parse(existing);
+
+    if (parsed.state === "done") return "duplicate";
+    if (parsed.state === "processing" && nowMs - Number(parsed.at) < UPDATE_PROCESSING_STALE_MS) {
+      return "duplicate";
+    }
+  } catch (err) {
+    return "duplicate";
+  }
+
+  return "claim";
+}
+
+function handleTelegramUpdate_(data) {
+  {
     // Handle interactive button taps
     if (data.callback_query) {
       const cqChatId = data.callback_query.message.chat.id.toString();
 
       if (ALLOWED_CHAT_IDS.indexOf(cqChatId) === -1) {
         Logger.log("Rejected callback_query from unauthorized chat: " + cqChatId);
-        return HtmlService.createHtmlOutput("OK");
+        return;
       }
 
       handleCallbackQuery(data.callback_query);
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
-    if (!data.message) return HtmlService.createHtmlOutput("OK");
+    if (!data.message) return;
 
     const message = data.message;
     const chatId = message.chat.id;
 
     if (ALLOWED_CHAT_IDS.indexOf(chatId.toString()) === -1) {
       Logger.log("Rejected message from unauthorized chat: " + chatId);
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
     let textPrompt = message.text || message.caption || "";
@@ -69,7 +155,7 @@ function doPost(e) {
         chatId,
         "⚠️ That command isn't supported yet. Send an expense like \"Kopi $1.50 DBS Visa\", or a PayNow screenshot."
       );
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
     if (command === "start") {
@@ -82,7 +168,7 @@ function doPost(e) {
         `I'll do the math and let you know your daily quota. Try sending your first expense now!`;
 
       sendTelegramMessage(chatId, welcomeMsg);
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
     // Handle photo uploads
@@ -100,7 +186,7 @@ function doPost(e) {
       if (!fileJson.ok) {
         Logger.log("Telegram getFile failed: " + fileRes.getContentText());
         sendTelegramMessage(chatId, "⚠️ Couldn't download that photo. Please try sending it again.");
-        return HtmlService.createHtmlOutput("OK");
+        return;
       }
 
       const imgRes = UrlFetchApp.fetch(
@@ -111,7 +197,7 @@ function doPost(e) {
       if (imgRes.getResponseCode() !== 200) {
         Logger.log("Telegram file download failed: " + imgRes.getResponseCode());
         sendTelegramMessage(chatId, "⚠️ Couldn't download that photo. Please try sending it again.");
-        return HtmlService.createHtmlOutput("OK");
+        return;
       }
 
       base64Image = Utilities.base64Encode(imgRes.getContent());
@@ -120,7 +206,7 @@ function doPost(e) {
 
     if (!textPrompt && !base64Image) {
       sendTelegramMessage(chatId, "⚠️ Please send a text expense or a PayNow screenshot.");
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
     // Call OpenAI API to classify expense
@@ -131,22 +217,18 @@ function doPost(e) {
     } catch (apiErr) {
       Logger.log("OpenAI call failed: " + apiErr.toString());
       sendTelegramMessage(chatId, "⚠️ Expense parser is temporarily unavailable. Please try again shortly.");
-      return HtmlService.createHtmlOutput("OK");
+      return;
     }
 
-    const normalizedAmount = parsed ? normalizeAmount(parsed.amount) : null;
+    const validation = validateParsedExpense(parsed);
 
-    if (
-      !parsed ||
-      normalizedAmount === null ||
-      !isValidSubcategory(parsed.subcategory)
-    ) {
+    if (!validation.ok) {
       Logger.log("Unparseable OpenAI result: " + JSON.stringify(parsed));
-      sendTelegramMessage(chatId, "⚠️ Couldn't parse expense details. Please try again.");
-      return HtmlService.createHtmlOutput("OK");
+      sendTelegramMessage(chatId, validation.message);
+      return;
     }
 
-    parsed.amount = normalizedAmount;
+    parsed.amount = validation.amount;
 
     // Default optional fields
     parsed.merchant = parsed.merchant || "";
@@ -156,12 +238,15 @@ function doPost(e) {
     // Lock around append + row lookup
     const lock = LockService.getScriptLock();
     let rowNumber;
+    let rowFingerprint = "";
 
     try {
       lock.waitLock(10000);
 
       const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
       const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+      if (!trackerSheet) throw new Error("Tracker tab not found: " + TRACKER_TAB);
 
       const todayStr = Utilities.formatDate(
         new Date(),
@@ -187,11 +272,15 @@ function doPost(e) {
 
       SpreadsheetApp.flush();
       rowNumber = trackerSheet.getLastRow();
+      rowFingerprint = fingerprintRow(
+        todayStr, parsed.subcategory, parsed.amount,
+        sanitizeSheetCell(parsed.description), sanitizeSheetCell(parsed.payment_method)
+      );
 
     } catch (lockErr) {
       Logger.log("Sheet write failed: " + lockErr.toString());
       sendTelegramMessage(chatId, "⚠️ Couldn't save that expense. Please try again.");
-      return HtmlService.createHtmlOutput("OK");
+      return;
 
     } finally {
       if (lock.hasLock()) lock.releaseLock();
@@ -207,136 +296,180 @@ function doPost(e) {
       parsed.payment_method
     );
 
-    sendTelegramWithButtons(chatId, replyMsg, rowNumber);
+    sendTelegramWithButtons(chatId, replyMsg, rowNumber, rowFingerprint);
 
-  } catch (err) {
-    Logger.log("Error in doPost: " + err.toString() + "\n" + (err.stack || ""));
   }
-
-  return HtmlService.createHtmlOutput("OK");
 }
 
 // ==============================================================================
 // 2. BUTTON CALLBACK PROCESSOR
 // ==============================================================================
 function handleCallbackQuery(callback) {
-  const callbackId = callback.id;
-  const chatId = callback.message.chat.id;
-  const messageId = callback.message.message_id;
-  const actionData = callback.data || "";
-
-  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const trackerSheet = ss.getSheetByName(TRACKER_TAB);
-
-  if (!trackerSheet) {
-    Logger.log("Tracker tab not found: " + TRACKER_TAB);
-    answerCallbackQuery(callbackId, "⚠️ Tracker sheet not found.");
+  if (!callback || !callback.message || !callback.message.chat || !callback.data) {
+    Logger.log("Ignored malformed callback_query");
     return;
   }
 
-  // 1. Confirm
-  if (actionData.startsWith("confirm_")) {
+  const callbackId = callback.id;
+  const chatId = callback.message.chat.id;
+  const messageId = callback.message.message_id;
+  const parsedAction = parseCallbackData(callback.data);
+
+  if (!parsedAction) {
+    answerCallbackQuery(callbackId, "⚠️ That button is no longer valid.");
+    return;
+  }
+
+  // Confirm needs no sheet access.
+  if (parsedAction.action === "confirm") {
     answerCallbackQuery(callbackId, "✅ Locked & Confirmed!");
     removeInlineKeyboard(chatId, messageId);
     return;
   }
 
-  answerCallbackQuery(callbackId);
-
-  // 2. Check MCC
-  if (actionData.startsWith("mcc_")) {
-    const rowNum = parseInt(actionData.split("_")[1], 10);
-
-    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
-      const subcat = trackerSheet.getRange(rowNum, 2).getValue();
-      const amount = parseFloat(trackerSheet.getRange(rowNum, 3).getValue());
-      const desc = trackerSheet.getRange(rowNum, 4).getValue();
-      const paymentMethod = trackerSheet.getRange(rowNum, 6).getValue();
-
-      const msgText = callback.message.text || "";
-      const merchant = extractField(msgText, "Merchant");
-      const mccText = formatMccResults(lookupMcc(merchant || desc));
-
-      const updatedMsg = buildLoggedMessage(
-        "✅ *Logged Expense!*",
-        desc,
-        subcat,
-        amount,
-        merchant,
-        mccText,
-        paymentMethod
-      );
-
-      editTelegramMessage(chatId, messageId, updatedMsg, buildKeyboard(rowNum, false));
-    }
-
+  if (parsedAction.action === "reclass" && !isValidSubcategory(parsedAction.subcategory)) {
+    Logger.log("Rejected reclassify to unknown subcategory: " + parsedAction.subcategory);
+    answerCallbackQuery(callbackId, "⚠️ Unknown bucket.");
     return;
   }
 
-  // 3. Reclassify
-  if (actionData.startsWith("reclass_")) {
-    const firstUnderscore = actionData.indexOf("_");
-    const secondUnderscore = actionData.indexOf("_", firstUnderscore + 1);
+  answerCallbackQuery(callbackId);
 
-    const rowNum = parseInt(
-      actionData.substring(firstUnderscore + 1, secondUnderscore),
-      10
-    );
+  // H3: lock around sheet reads/writes so quick taps cannot interleave.
+  // The MCC network lookup happens after the lock is released.
+  const lock = LockService.getScriptLock();
+  let snapshot = null;
+  let staleRow = false;
 
-    const newSubcat = actionData.substring(secondUnderscore + 1);
+  try {
+    lock.waitLock(10000);
 
-    if (!isValidSubcategory(newSubcat)) {
-      Logger.log("Rejected reclassify to unknown subcategory: " + newSubcat);
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!trackerSheet) {
+      Logger.log("Tracker tab not found: " + TRACKER_TAB);
+      answerCallbackQuery(callbackId, "⚠️ Tracker sheet not found.");
       return;
     }
 
-    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
-      trackerSheet.getRange(rowNum, 2).setValue(newSubcat);
-      SpreadsheetApp.flush();
+    const rowNum = parsedAction.rowNum;
 
-      const itemDesc = trackerSheet.getRange(rowNum, 4).getValue();
-      const amount = parseFloat(trackerSheet.getRange(rowNum, 3).getValue());
-      const paymentMethod = trackerSheet.getRange(rowNum, 6).getValue();
-
-      const msgText = callback.message.text || "";
-      const merchant = extractField(msgText, "Merchant");
-      const mccText = extractField(msgText, "MCC");
-
-      const updatedMsg = buildLoggedMessage(
-        "✏️ *Reclassified & Locked!*",
-        itemDesc,
-        newSubcat,
-        amount,
-        merchant,
-        mccText,
-        paymentMethod
+    if (!Number.isInteger(rowNum) || rowNum <= 1 || rowNum > trackerSheet.getLastRow()) {
+      staleRow = true;
+    } else {
+      const values = trackerSheet.getRange(rowNum, 1, 1, 6).getValues()[0];
+      snapshot = {
+        date: values[COL.DATE - 1] instanceof Date
+          ? Utilities.formatDate(values[COL.DATE - 1], Session.getScriptTimeZone(), "yyyy-MM-dd")
+          : String(values[COL.DATE - 1]).trim(),
+        subcategory: values[COL.SUBCATEGORY - 1],
+        amount: parseFloat(values[COL.AMOUNT - 1]),
+        description: values[COL.DESCRIPTION - 1],
+        paymentMethod: values[COL.PAYMENT_METHOD - 1]
+      };
+      snapshot.fingerprint = fingerprintRow(
+        snapshot.date, snapshot.subcategory, snapshot.amount,
+        snapshot.description, snapshot.paymentMethod
       );
 
-      editTelegramMessage(chatId, messageId, updatedMsg);
-      removeInlineKeyboard(chatId, messageId);
+      // Buttons now carry a row fingerprint: if rows shifted since the
+      // message was sent, refuse rather than act on a different expense.
+      // Old buttons without a fingerprint keep working (transition).
+      if (parsedAction.fingerprint && parsedAction.fingerprint !== snapshot.fingerprint) {
+        staleRow = true;
+        snapshot = null;
+      } else if (parsedAction.action === "reclass") {
+        trackerSheet.getRange(rowNum, COL.SUBCATEGORY).setValue(parsedAction.subcategory);
+        SpreadsheetApp.flush();
+        snapshot.subcategory = parsedAction.subcategory;
+      } else if (parsedAction.action === "delete") {
+        trackerSheet.deleteRow(rowNum);
+        SpreadsheetApp.flush();
+      }
     }
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
   }
 
-  // 4. Delete / Undo
-  else if (actionData.startsWith("delete_")) {
-    const rowNum = parseInt(actionData.split("_")[1], 10);
-
-    if (Number.isInteger(rowNum) && rowNum > 1 && rowNum <= trackerSheet.getLastRow()) {
-      const itemDesc = trackerSheet.getRange(rowNum, 4).getValue();
-      const amount = trackerSheet.getRange(rowNum, 3).getValue();
-
-      trackerSheet.deleteRow(rowNum);
-      SpreadsheetApp.flush();
-
-      editTelegramMessage(
-        chatId,
-        messageId,
-        `🗑️ *Deleted!* Removed *$${amount}* (${escapeMd(itemDesc)}) from your tracker.`
-      );
-
-      removeInlineKeyboard(chatId, messageId);
-    }
+  if (staleRow || !snapshot) {
+    editTelegramMessage(
+      chatId,
+      messageId,
+      "⚠️ *That row has changed* since this message was sent, so I didn't touch it. Check the sheet directly."
+    );
+    removeInlineKeyboard(chatId, messageId);
+    return;
   }
+
+  const msgText = callback.message.text || "";
+  const merchant = extractField(msgText, "Merchant");
+
+  if (parsedAction.action === "mcc") {
+    const mccText = formatMccResults(lookupMcc(merchant || snapshot.description));
+    const updatedMsg = buildLoggedMessage(
+      "✅ *Logged Expense!*", snapshot.description, snapshot.subcategory,
+      snapshot.amount, merchant, mccText, snapshot.paymentMethod
+    );
+    editTelegramMessage(
+      chatId, messageId, updatedMsg,
+      buildKeyboard(parsedAction.rowNum, false, snapshot.fingerprint)
+    );
+  } else if (parsedAction.action === "reclass") {
+    const updatedMsg = buildLoggedMessage(
+      "✏️ *Reclassified & Locked!*", snapshot.description, snapshot.subcategory,
+      snapshot.amount, merchant, extractField(msgText, "MCC"), snapshot.paymentMethod
+    );
+    editTelegramMessage(chatId, messageId, updatedMsg);
+    removeInlineKeyboard(chatId, messageId);
+  } else if (parsedAction.action === "delete") {
+    editTelegramMessage(
+      chatId,
+      messageId,
+      `🗑️ *Deleted!* Removed *$${Number(snapshot.amount).toFixed(2)}* (${escapeMd(snapshot.description)}) from your tracker.`
+    );
+    removeInlineKeyboard(chatId, messageId);
+  }
+}
+
+// Callback data formats:
+//   confirm_<row>[_<fingerprint>]        delete_<row>[_<fingerprint>]
+//   mcc_<row>[_<fingerprint>]            reclass_<row>[_<fingerprint>]_<subcategory>
+function parseCallbackData(data) {
+  const text = String(data || "");
+  const match = text.match(/^(confirm|delete|mcc|reclass)_(\d+)(?:_([0-9a-f]{8}))?(?:_(.+))?$/);
+
+  if (!match) return null;
+
+  const action = match[1];
+  const rowNum = parseInt(match[2], 10);
+  const fingerprint = match[3] || "";
+  const rest = match[4] || "";
+
+  if (action === "reclass") {
+    // Old format reclass_<row>_<subcategory>: subcategory lands in rest,
+    // unless it was captured as a fingerprint-looking token (it cannot be,
+    // bucket names contain spaces and capitals).
+    if (!rest) return null;
+    return { action: action, rowNum: rowNum, fingerprint: fingerprint, subcategory: rest };
+  }
+
+  if (rest) return null;
+  return { action: action, rowNum: rowNum, fingerprint: fingerprint, subcategory: "" };
+}
+
+// Short stable hash of a tracker row's identity fields. Not cryptographic;
+// it only detects that a button's row no longer holds the same expense.
+function fingerprintRow(date, subcategory, amount, description, paymentMethod) {
+  const cents = Math.round(Number(amount) * 100);
+  const text = [date, subcategory, cents, description, paymentMethod].join("|");
+  let hash = 5381;
+
+  for (let i = 0; i < text.length; i++) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) >>> 0;
+  }
+
+  return ("0000000" + hash.toString(16)).slice(-8);
 }
 
 // ==============================================================================
@@ -364,10 +497,14 @@ Payment method rules:
 - Return an empty string if payment method cannot be identified.
 - Preserve the recognizable card or account name.
 
+Amount rules:
+- Return 0 only when the charge is explicitly $0, free, or no charge.
+- Return null when no amount can be identified; never guess 0 for unknown.
+
 Return strictly JSON with this exact schema:
 {
   "subcategory": "Variable Monthly Needs" | "Variable Investments" | "Variable Monthly Wants",
-  "amount": <number>,
+  "amount": <number or null>,
   "description": "<short exact description of purchase>",
   "merchant": "<store/merchant name only, without the item; empty string if none is identifiable>",
   "payment_method": "<payment method; empty string if unknown>"
@@ -513,19 +650,58 @@ function isValidSubcategory(subcategory) {
   return VALID_SUBCATEGORIES.indexOf(subcategory) !== -1;
 }
 
-// Returns a positive amount rounded to cents, or null when unusable.
+// Returns an amount rounded to cents, or null when unusable. Exactly 0 is
+// valid: an explicit $0/free charge should log as $0.00, not fail parsing.
 // The cap is a sanity guard against parser misreads (e.g. a phone number
 // or balance read as the amount), not a budget limit.
 function normalizeAmount(value) {
+  if (value === null || value === undefined || value === "") return null;
+
   const amount = Number(value);
 
-  if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
+  if (!Number.isFinite(amount) || amount < 0 || amount > 1000000) {
     return null;
   }
 
+  if (amount === 0) return 0;
+
   const rounded = Math.round(amount * 100) / 100;
 
+  // A positive amount that rounds to $0.00 is a misread, not a free charge.
   return rounded > 0 ? rounded : null;
+}
+
+// Validates parser output and returns a user-facing reason when it cannot
+// be logged, so failures explain themselves instead of a generic parse error.
+function validateParsedExpense(parsed) {
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, message: "⚠️ Couldn't parse expense details. Please try again." };
+  }
+
+  if (parsed.amount === null || parsed.amount === undefined || parsed.amount === "") {
+    return {
+      ok: false,
+      message: "⚠️ I couldn't identify an amount. Please resend with the amount, e.g. \"Kopi $1.50\"."
+    };
+  }
+
+  const amount = normalizeAmount(parsed.amount);
+
+  if (amount === null) {
+    return {
+      ok: false,
+      message: "⚠️ That amount doesn't look right. Please resend with a clear amount, e.g. \"Kopi $1.50\"."
+    };
+  }
+
+  if (!isValidSubcategory(parsed.subcategory)) {
+    return {
+      ok: false,
+      message: "⚠️ I couldn't tell which bucket that belongs to. Please resend with a bit more detail."
+    };
+  }
+
+  return { ok: true, amount: amount };
 }
 
 // Neutralise spreadsheet formula injection: a cell starting with =, +, -
@@ -696,29 +872,30 @@ function sendDailySummary() {
 // ==============================================================================
 // 8. TELEGRAM API UTILITIES
 // ==============================================================================
-function buildKeyboard(rowNumber, includeMcc) {
+function buildKeyboard(rowNumber, includeMcc, fingerprint) {
+  const suffix = fingerprint ? `_${fingerprint}` : "";
   const keyboard = [
     [
-      { text: "➡️ Needs", callback_data: `reclass_${rowNumber}_Variable Monthly Needs` },
-      { text: "➡️ Wants", callback_data: `reclass_${rowNumber}_Variable Monthly Wants` },
-      { text: "➡️ Savings", callback_data: `reclass_${rowNumber}_Variable Investments` }
+      { text: "➡️ Needs", callback_data: `reclass_${rowNumber}${suffix}_Variable Monthly Needs` },
+      { text: "➡️ Wants", callback_data: `reclass_${rowNumber}${suffix}_Variable Monthly Wants` },
+      { text: "➡️ Investments", callback_data: `reclass_${rowNumber}${suffix}_Variable Investments` }
     ],
     [
-      { text: "✅ Confirm", callback_data: `confirm_${rowNumber}` },
-      { text: "❌ Undo", callback_data: `delete_${rowNumber}` }
+      { text: "✅ Confirm", callback_data: `confirm_${rowNumber}${suffix}` },
+      { text: "❌ Undo", callback_data: `delete_${rowNumber}${suffix}` }
     ]
   ];
 
   if (includeMcc) {
     keyboard.unshift([
-      { text: "🔎 Check MCC", callback_data: `mcc_${rowNumber}` }
+      { text: "🔎 Check MCC", callback_data: `mcc_${rowNumber}${suffix}` }
     ]);
   }
 
   return keyboard;
 }
 
-function sendTelegramWithButtons(chatId, text, rowNumber) {
+function sendTelegramWithButtons(chatId, text, rowNumber, fingerprint) {
   const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
 
   const payload = {
@@ -726,7 +903,7 @@ function sendTelegramWithButtons(chatId, text, rowNumber) {
     text: text,
     parse_mode: "Markdown",
     reply_markup: {
-      inline_keyboard: buildKeyboard(rowNumber, true)
+      inline_keyboard: buildKeyboard(rowNumber, true, fingerprint)
     }
   };
 
