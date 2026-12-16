@@ -23,6 +23,10 @@ vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
   buildKeyboard,
+  buildMccUrl,
+  largestPhoto,
+  mimeFromPath,
+  resolveExpenseDate,
   decideUpdateClaim,
   fingerprintRow,
   parseCallbackData,
@@ -191,4 +195,38 @@ test("buildKeyboard embeds the fingerprint when given", () => {
   assert.equal(kb[0][0].callback_data, "mcc_7_abcd1234");
   assert.equal(kb[2][1].callback_data, "delete_7_abcd1234");
   assert.ok(kb.flat().every((b) => b.callback_data.length <= 64));
+});
+
+test("validateParsedExpense gates currency, confidence and date", () => {
+  const base = { amount: 5, subcategory: "Variable Monthly Needs", confidence: 0.95, date: "", currency: "SGD" };
+  assert.equal(validateParsedExpense(base, "2026-12-16").dateStr, "2026-12-16");
+  assert.match(validateParsedExpense({ ...base, currency: "USD" }, "2026-12-16").message, /only log SGD/);
+  assert.match(validateParsedExpense({ ...base, confidence: 0.4 }, "2026-12-16").message, /not confident/);
+  assert.match(validateParsedExpense({ ...base, confidence: 0.7 }, "2026-12-16").warning, /Low-confidence/);
+  assert.equal(validateParsedExpense({ ...base, date: "2026-12-01" }, "2026-12-16").dateStr, "2026-12-01");
+  assert.equal(validateParsedExpense({ ...base, date: "2027-01-01" }, "2026-12-16").ok, false);
+});
+
+test("resolveExpenseDate rejects impossible and stale dates", () => {
+  assert.equal(resolveExpenseDate("", "2026-12-16"), "2026-12-16");
+  assert.equal(resolveExpenseDate("2026-02-30", "2026-12-16"), null);
+  assert.equal(resolveExpenseDate("2020-01-01", "2026-12-16"), null);
+  assert.equal(resolveExpenseDate("16/12/2026", "2026-12-16"), null);
+});
+
+test("buildMccUrl handles endpoint shapes", () => {
+  assert.equal(buildMccUrl("https://x.test/mcc?q=", "Toast Box"), "https://x.test/mcc?q=Toast+Box");
+  assert.equal(buildMccUrl("https://x.test/mcc", "Toast Box"), "https://x.test/mcc?q=Toast+Box");
+  assert.equal(buildMccUrl("https://x.test/mcc?a=1", "Toast Box"), "https://x.test/mcc?a=1&q=Toast+Box");
+});
+
+test("largestPhoto and mimeFromPath pick the best image", () => {
+  const photos = [
+    { file_id: "s", width: 90, height: 90 },
+    { file_id: "l", width: 1280, height: 960 },
+    { file_id: "m", width: 320, height: 240 },
+  ];
+  assert.equal(largestPhoto(photos).file_id, "l");
+  assert.equal(mimeFromPath("photos/file_1.png"), "image/png");
+  assert.equal(mimeFromPath("photos/file_1"), "image/jpeg");
 });
