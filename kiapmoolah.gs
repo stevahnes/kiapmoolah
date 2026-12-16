@@ -1,23 +1,50 @@
 
 // ==============================================================================
-// CONFIGURATION - REPLACE WITH YOUR KEYS
+// CONFIGURATION
 // ==============================================================================
-const TELEGRAM_BOT_TOKEN = "YOUR_BOT_TOKEN";
-const OPENAI_API_KEY = "YOUR_API_KEY";
-const WEBAPP_URL = "YOUR_WEBAPP_URL";
-const SPREADSHEET_ID = "YOUR_SHEET_ID";
+// Preferred: set these as Script Properties (Apps Script editor ->
+// Project Settings -> Script Properties) so real values never live in
+// source control. Any property that is not set falls back to the
+// placeholder below, so the paste-and-fill flow keeps working.
+//
+//   TELEGRAM_BOT_TOKEN  OPENAI_API_KEY  WEBAPP_URL  SPREADSHEET_ID
+//   WEBHOOK_SECRET      ALLOWED_CHAT_IDS (comma-separated chat IDs)
+//   DASHBOARD_TAB       TRACKER_TAB     MCC_API_URL
+//
+// Never commit real values: this repository is public.
+function getConfig_(name, fallback) {
+  try {
+    if (typeof PropertiesService !== "undefined") {
+      const value = PropertiesService.getScriptProperties().getProperty(name);
+
+      if (value) return value;
+    }
+  } catch (err) {
+    Logger.log("Could not read Script Property " + name + ": " + err.toString());
+  }
+
+  return fallback;
+}
+
+const TELEGRAM_BOT_TOKEN = getConfig_("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN");
+const OPENAI_API_KEY = getConfig_("OPENAI_API_KEY", "YOUR_API_KEY");
+const WEBAPP_URL = getConfig_("WEBAPP_URL", "YOUR_WEBAPP_URL");
+const SPREADSHEET_ID = getConfig_("SPREADSHEET_ID", "YOUR_SHEET_ID");
 
 // Security: use your own random string.
-const WEBHOOK_SECRET = "RANDOM_STRING";
+const WEBHOOK_SECRET = getConfig_("WEBHOOK_SECRET", "RANDOM_STRING");
 
 // Only these Telegram chat IDs may use the bot / receive the daily summary.
-const ALLOWED_CHAT_IDS = ["YOUR_CHAT_ID"];
+const ALLOWED_CHAT_IDS = getConfig_("ALLOWED_CHAT_IDS", "YOUR_CHAT_ID")
+  .split(",")
+  .map(id => id.trim())
+  .filter(id => id !== "");
 
 // Sheet Tab Names
-const DASHBOARD_TAB = "DASHBOARD_SHEET_NAME";
-const TRACKER_TAB = "TRACKER_SHEET_NAME";
+const DASHBOARD_TAB = getConfig_("DASHBOARD_TAB", "DASHBOARD_SHEET_NAME");
+const TRACKER_TAB = getConfig_("TRACKER_TAB", "TRACKER_SHEET_NAME");
 
-const MCC_API_URL = "YOUR_MCC_CHECKER_SERVICE_URL";
+const MCC_API_URL = getConfig_("MCC_API_URL", "YOUR_MCC_CHECKER_SERVICE_URL");
 
 // ==============================================================================
 // 1. MAIN TELEGRAM WEBHOOK HANDLER
