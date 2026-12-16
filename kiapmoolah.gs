@@ -1048,3 +1048,49 @@ function setupDailyTrigger() {
     .atHour(8)
     .create();
 }
+
+// One-time migration: copy the config constants above into Script
+// Properties, so real values no longer need to live in source. Run once
+// from the editor after filling in real values (or after setting some
+// properties manually). Placeholder values are skipped, never stored.
+// Logs property names only, never values. Safe to re-run.
+function setupFromConfig() {
+  const placeholders = {
+    TELEGRAM_BOT_TOKEN: "YOUR_BOT_TOKEN",
+    OPENAI_API_KEY: "YOUR_API_KEY",
+    WEBAPP_URL: "YOUR_WEBAPP_URL",
+    SPREADSHEET_ID: "YOUR_SHEET_ID",
+    WEBHOOK_SECRET: "RANDOM_STRING",
+    ALLOWED_CHAT_IDS: "YOUR_CHAT_ID",
+    DASHBOARD_TAB: "DASHBOARD_SHEET_NAME",
+    TRACKER_TAB: "TRACKER_SHEET_NAME",
+    MCC_API_URL: "YOUR_MCC_CHECKER_SERVICE_URL"
+  };
+  const values = {
+    TELEGRAM_BOT_TOKEN: TELEGRAM_BOT_TOKEN,
+    OPENAI_API_KEY: OPENAI_API_KEY,
+    WEBAPP_URL: WEBAPP_URL,
+    SPREADSHEET_ID: SPREADSHEET_ID,
+    WEBHOOK_SECRET: WEBHOOK_SECRET,
+    ALLOWED_CHAT_IDS: ALLOWED_CHAT_IDS.join(","),
+    DASHBOARD_TAB: DASHBOARD_TAB,
+    TRACKER_TAB: TRACKER_TAB,
+    MCC_API_URL: MCC_API_URL
+  };
+  const toSet = {};
+  const skipped = [];
+  Object.keys(values).forEach(function (name) {
+    if (values[name] && values[name] !== placeholders[name]) {
+      toSet[name] = values[name];
+    } else {
+      skipped.push(name);
+    }
+  });
+  if (Object.keys(toSet).length > 0) {
+    PropertiesService.getScriptProperties().setProperties(toSet);
+  }
+  Logger.log("Script Properties set: " + Object.keys(toSet).join(", "));
+  if (skipped.length > 0) {
+    Logger.log("Skipped placeholders (set manually): " + skipped.join(", "));
+  }
+}

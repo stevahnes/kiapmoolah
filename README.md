@@ -85,24 +85,79 @@ where they are, or update `getSubcategoryStats` to match.
 - Rotating anything: change the value in the deployed script, redeploy, and
   re-run `setTelegramWebhook()` if the webhook secret or URL changed.
 
-## Development
+## Development and CI/CD
 
-Pure helpers (message formatting, field extraction, MCC formatting, keyboard
-layout) are covered by Node's built-in test runner — no dependencies:
+Tests use Node's built-in test runner, no runtime dependencies:
 
 ```sh
+npm ci
 npm test
 ```
 
-CI runs the same command on every push to `main` and every pull request.
-Apps Script APIs (Sheets, UrlFetch, LockService) are not exercised by the
-tests; verify those paths against a test sheet and a test bot before
-deploying to the live one.
+CI runs `npm test` on every pull request and push to `main`. CD deploys
+to Google Apps Script with [clasp](https://github.com/google/clasp) from
+GitHub Actions, gated by the `production` environment so a human approves
+each production deploy. The workflow lives in
+`.github/workflows/deploy.yml` and supersedes the older test-only
+`ci.yml`.
+
+### One-time setup
+
+1. Enable the Apps Script API at
+   <https://script.google.com/home/usersettings>.
+2. `npm ci && npx clasp login` and authorise your Google account.
+3. Copy `.clasp.json.example` to `.clasp.json` (gitignored) and set
+   `scriptId` from Apps Script editor, Project Settings, IDs.
+   Or run `npx clasp clone <SCRIPT_ID>` in a scratch folder to confirm
+   the ID. Never commit `.clasp.json` or `.clasprc.json`.
+4. Confirm the existing web app deployment ID with
+   `npx clasp list-deployments`. CD updates that deployment in place
+   (`clasp deploy --deploymentId ...`), so the web app URL and Telegram
+   webhook never change. Never deploy without `--deploymentId`; that
+   creates a new URL and strands the webhook.
+5. Migrate config to Script Properties: fill real values in the deployed
+   script once, run `setupFromConfig()` from the editor, check the log
+   lists every property as set, then restore placeholders in source.
+   Or set each property manually under Project Settings, Script
+   Properties. Required: `TELEGRAM_BOT_TOKEN`, `OPENAI_API_KEY`,
+   `WEBAPP_URL`, `SPREADSHEET_ID`, `WEBHOOK_SECRET`, `ALLOWED_CHAT_IDS`,
+   `DASHBOARD_TAB`, `TRACKER_TAB`, `MCC_API_URL`.
+6. GitHub repo, Settings, Secrets and variables, Actions:
+   - Secret `CLASPRC_JSON`: full contents of `~/.clasprc.json` after
+     `clasp login`. This is a Google OAuth credential; treat it like a
+     password and rotate by re-running `clasp login` and replacing it.
+   - Variable `SCRIPT_ID`: the Apps Script project ID.
+   - Variable `DEPLOYMENT_ID`: the existing web app deployment ID.
+7. GitHub repo, Settings, Environments: create `production`, add
+   yourself as required reviewer, and limit deployment branches to
+   `main`.
+8. Branch protection on `main`: require a pull request, require the
+   `test` status check, block force pushes and deletions.
+
+### Deploying
+
+Merge to `main` (or run the workflow manually), approve the
+`production` environment prompt, and Actions runs tests, `clasp push`,
+then updates the existing deployment. Local equivalent:
+
+```sh
+DEPLOYMENT_ID=<id> npm run deploy
+```
+
+After the first CD deploy, send `/start` and a $0 test expense in
+Telegram and check the sheet. Re-run `setTelegramWebhook()` and
+`setupDailyTrigger()` from the editor only if the webhook URL/secret or
+trigger setup changes; routine deploys do not need them.
+
+`appsscript.json` pins the manifest: Asia/Singapore timezone, V8,
+web app executing as the deployer with anonymous access (Telegram cannot
+sign in; the webhook secret and chat allowlist are the gate), and only
+the Sheets, external-request and trigger scopes the code uses.
+`.claspignore` ensures only `kiapmoolah.gs` and `appsscript.json` are
+pushed; tests and docs stay in GitHub.
 
 ## Known limitations
 
 See [issue #1](https://github.com/stevahnes/kiapmoolah/issues/1) for the
-full audit. The short version: no webhook idempotency yet (Telegram retries
-can duplicate a row), buttons address rows by position (manual sheet edits
-can make an old button act on the wrong row), merchant/MCC are not stored in
-the sheet, and only `/start` is implemented as a command.
+full audit. Buttons still address rows by position (mitigated by row
+fingerprints), and merchant/MCC are not stored in the sheet.

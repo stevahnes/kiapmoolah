@@ -3,6 +3,7 @@
 .env.*
 *.local.gs
 .clasp.json
+.clasprc.json
 
 # Node (tests/CI tooling)
 node_modules/
