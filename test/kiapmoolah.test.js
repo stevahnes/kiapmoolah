@@ -22,7 +22,9 @@ const context = vm.createContext({ console });
 vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
+  buildExpenseParserPayload_,
   buildKeyboard,
+  resolveOpenAIModel_,
   buildMccUrl,
   largestPhoto,
   mimeFromPath,
@@ -256,4 +258,42 @@ test("largestPhoto and mimeFromPath pick the best image", () => {
   assert.equal(largestPhoto(photos).file_id, "l");
   assert.equal(mimeFromPath("photos/file_1.png"), "image/png");
   assert.equal(mimeFromPath("photos/file_1"), "image/jpeg");
+});
+
+test("parser defaults to Luna with reasoning off and strict schema intact", () => {
+  assert.equal(resolveOpenAIModel_(), "gpt-6-luna");
+
+  const userContent = [
+    { type: "text", text: "Extract transaction details from this image." },
+    {
+      type: "image_url",
+      image_url: { url: "data:image/jpeg;base64,AAAA", detail: "high" },
+    },
+  ];
+  const payload = buildExpenseParserPayload_("system", userContent, "gpt-6-luna");
+
+  assert.equal(payload.model, "gpt-6-luna");
+  assert.equal(payload.reasoning_effort, "none");
+  assert.equal(payload.temperature, 0.1);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.messages)), [
+    { role: "system", content: "system" },
+    { role: "user", content: userContent },
+  ]);
+  const format = payload.response_format;
+  assert.equal(format.type, "json_schema");
+  assert.equal(format.json_schema.strict, true);
+  assert.equal(format.json_schema.schema.additionalProperties, false);
+  assert.deepEqual(
+    [...format.json_schema.schema.required],
+    [
+      "subcategory", "amount", "description", "merchant",
+      "payment_method", "confidence", "date", "currency",
+    ]
+  );
+});
+
+test("OPENAI_MODEL override to a non-reasoning model omits reasoning_effort", () => {
+  const payload = buildExpenseParserPayload_("system", [], "some-other-model");
+  assert.equal(payload.model, "some-other-model");
+  assert.equal("reasoning_effort" in payload, false);
 });
