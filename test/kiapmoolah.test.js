@@ -22,12 +22,21 @@ const context = vm.createContext({ console });
 vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
+  buildExpenseParserPayload_,
   buildKeyboard,
+  resolveOpenAIModel_,
+  buildMccUrl,
+  largestPhoto,
+  mimeFromPath,
+  resolveExpenseDate,
   decideUpdateClaim,
   fingerprintRow,
   parseCallbackData,
   validateParsedExpense,
-  escapeMd,
+  escapeHtml,
+  findDashboardColumns,
+  formatMoney,
+  monthMath,
   extractField,
   formatMccResults,
   isValidSubcategory,
@@ -40,7 +49,10 @@ test("script parses and exposes its helpers", () => {
   for (const fn of [
     buildKeyboard,
     decideUpdateClaim,
-    escapeMd,
+    escapeHtml,
+  findDashboardColumns,
+  formatMoney,
+  monthMath,
     fingerprintRow,
     parseCallbackData,
     validateParsedExpense,
@@ -55,10 +67,31 @@ test("script parses and exposes its helpers", () => {
   }
 });
 
-test("escapeMd escapes legacy Markdown metacharacters", () => {
-  assert.equal(escapeMd("a_b*c`d[e"), "a\\_b\\*c\\`d\\[e");
-  assert.equal(escapeMd("plain text"), "plain text");
-  assert.equal(escapeMd(42), "42");
+test("escapeHtml escapes HTML metacharacters only", () => {
+  assert.equal(escapeHtml("a<b>&c_d*e"), "a&lt;b&gt;&amp;c_d*e");
+  assert.equal(escapeHtml(null), "");
+});
+
+test("formatMoney adds separators and handles negatives", () => {
+  assert.equal(formatMoney(1234.5), "$1,234.50");
+  assert.equal(formatMoney(0), "$0.00");
+  assert.equal(formatMoney(-12.3), "-$12.30");
+});
+
+test("monthMath computes days left in month", () => {
+  assert.deepEqual({ ...monthMath("2026-12-16") }, { totalDays: 31, daysLeft: 16 });
+  assert.deepEqual({ ...monthMath("2026-02-28") }, { totalDays: 28, daysLeft: 1 });
+});
+
+test("findDashboardColumns prefers headers, falls back to positional", () => {
+  assert.deepEqual(
+    { ...findDashboardColumns([["Bucket", "Remaining", "Quota"]]) },
+    { subcategory: 0, remaining: 1, quota: 2 }
+  );
+  assert.deepEqual(
+    { ...findDashboardColumns([["x", "y"]]) },
+    { subcategory: 1, remaining: 4, quota: 5 }
+  );
 });
 
 test("singleLine collapses whitespace and newlines", () => {
@@ -191,4 +224,76 @@ test("buildKeyboard embeds the fingerprint when given", () => {
   assert.equal(kb[0][0].callback_data, "mcc_7_abcd1234");
   assert.equal(kb[2][1].callback_data, "delete_7_abcd1234");
   assert.ok(kb.flat().every((b) => b.callback_data.length <= 64));
+});
+
+test("validateParsedExpense gates currency, confidence and date", () => {
+  const base = { amount: 5, subcategory: "Variable Monthly Needs", confidence: 0.95, date: "", currency: "SGD" };
+  assert.equal(validateParsedExpense(base, "2026-12-16").dateStr, "2026-12-16");
+  assert.match(validateParsedExpense({ ...base, currency: "USD" }, "2026-12-16").message, /only log SGD/);
+  assert.match(validateParsedExpense({ ...base, confidence: 0.4 }, "2026-12-16").message, /not confident/);
+  assert.match(validateParsedExpense({ ...base, confidence: 0.7 }, "2026-12-16").warning, /Low-confidence/);
+  assert.equal(validateParsedExpense({ ...base, date: "2026-12-01" }, "2026-12-16").dateStr, "2026-12-01");
+  assert.equal(validateParsedExpense({ ...base, date: "2027-01-01" }, "2026-12-16").ok, false);
+});
+
+test("resolveExpenseDate rejects impossible and stale dates", () => {
+  assert.equal(resolveExpenseDate("", "2026-12-16"), "2026-12-16");
+  assert.equal(resolveExpenseDate("2026-02-30", "2026-12-16"), null);
+  assert.equal(resolveExpenseDate("2020-01-01", "2026-12-16"), null);
+  assert.equal(resolveExpenseDate("16/12/2026", "2026-12-16"), null);
+});
+
+test("buildMccUrl handles endpoint shapes", () => {
+  assert.equal(buildMccUrl("https://x.test/mcc?q=", "Toast Box"), "https://x.test/mcc?q=Toast+Box");
+  assert.equal(buildMccUrl("https://x.test/mcc", "Toast Box"), "https://x.test/mcc?q=Toast+Box");
+  assert.equal(buildMccUrl("https://x.test/mcc?a=1", "Toast Box"), "https://x.test/mcc?a=1&q=Toast+Box");
+});
+
+test("largestPhoto and mimeFromPath pick the best image", () => {
+  const photos = [
+    { file_id: "s", width: 90, height: 90 },
+    { file_id: "l", width: 1280, height: 960 },
+    { file_id: "m", width: 320, height: 240 },
+  ];
+  assert.equal(largestPhoto(photos).file_id, "l");
+  assert.equal(mimeFromPath("photos/file_1.png"), "image/png");
+  assert.equal(mimeFromPath("photos/file_1"), "image/jpeg");
+});
+
+test("parser defaults to Luna with reasoning off and strict schema intact", () => {
+  assert.equal(resolveOpenAIModel_(), "gpt-6-luna");
+
+  const userContent = [
+    { type: "text", text: "Extract transaction details from this image." },
+    {
+      type: "image_url",
+      image_url: { url: "data:image/jpeg;base64,AAAA", detail: "high" },
+    },
+  ];
+  const payload = buildExpenseParserPayload_("system", userContent, "gpt-6-luna");
+
+  assert.equal(payload.model, "gpt-6-luna");
+  assert.equal(payload.reasoning_effort, "none");
+  assert.equal(payload.temperature, 0.1);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.messages)), [
+    { role: "system", content: "system" },
+    { role: "user", content: userContent },
+  ]);
+  const format = payload.response_format;
+  assert.equal(format.type, "json_schema");
+  assert.equal(format.json_schema.strict, true);
+  assert.equal(format.json_schema.schema.additionalProperties, false);
+  assert.deepEqual(
+    [...format.json_schema.schema.required],
+    [
+      "subcategory", "amount", "description", "merchant",
+      "payment_method", "confidence", "date", "currency",
+    ]
+  );
+});
+
+test("OPENAI_MODEL override to a non-reasoning model omits reasoning_effort", () => {
+  const payload = buildExpenseParserPayload_("system", [], "some-other-model");
+  assert.equal(payload.model, "some-other-model");
+  assert.equal("reasoning_effort" in payload, false);
 });
