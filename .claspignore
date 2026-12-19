@@ -1,0 +1,5 @@
+# Only the bot and its manifest go to Apps Script.
+# Everything else (tests, docs, tooling) stays in GitHub.
+**/*
+!kiapmoolah.gs
+!appsscript.json

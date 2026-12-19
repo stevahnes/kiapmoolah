@@ -1,1 +1,19 @@
-{"description":"AI Telegram budget bot backed by Google Apps Script and Sheets","engines":{"node":">=20"},"name":"kiapmoolah","private":true,"scripts":{"test":"node --test"},"version":"1.0.0"}
+{
+  "description": "AI Telegram budget bot backed by Google Apps Script and Sheets",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "kiapmoolah",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "clasp:login": "clasp login",
+    "clasp:status": "clasp show-file-status",
+    "push": "clasp push --force",
+    "deploy": "npm test && clasp push --force && clasp deploy --deploymentId \"$DEPLOYMENT_ID\" --description \"Manual deploy\""
+  },
+  "version": "1.0.0",
+  "devDependencies": {
+    "@google/clasp": "3.4.1"
+  }
+}

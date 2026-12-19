@@ -1,0 +1,86 @@
+name: CI/CD
+
+# CI on every PR and push to main. CD only from main (push or manual
+# dispatch), gated by the `production` environment's required reviewers.
+# This file supersedes .github/workflows/ci.yml; delete ci.yml when
+# committing this to avoid duplicate test runs.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  deploy:
+    name: deploy
+    needs: test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    env:
+      CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+      SCRIPT_ID: ${{ vars.SCRIPT_ID }}
+      DEPLOYMENT_ID: ${{ vars.DEPLOYMENT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      - name: Validate deploy configuration
+        run: |
+          set -eu
+          : "${CLASPRC_JSON:?CLASPRC_JSON secret is not set}"
+          : "${SCRIPT_ID:?SCRIPT_ID variable is not set}"
+          : "${DEPLOYMENT_ID:?DEPLOYMENT_ID variable is not set}"
+
+      - name: Restore clasp credentials
+        run: |
+          set -eu
+          umask 077
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          chmod 600 "$HOME/.clasprc.json"
+          printf '{"scriptId":"%s","rootDir":".","fileExtension":"gs"}\n' \
+            "$SCRIPT_ID" > .clasp.json
+
+      - name: Push to Apps Script
+        run: npx clasp push --force
+
+      # Update the existing deployment in place so the web app URL and
+      # Telegram webhook stay stable. Never deploy without this ID.
+      - name: Deploy existing web app deployment
+        run: >-
+          npx clasp deploy
+          --deploymentId "$DEPLOYMENT_ID"
+          --description "GitHub Actions ${{ github.sha }}"
+
+      - name: Clean up credentials
+        if: always()
+        run: rm -f "$HOME/.clasprc.json" .clasp.json
