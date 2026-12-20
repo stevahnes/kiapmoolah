@@ -31,6 +31,23 @@ const {
   buildEditKeyboard,
   buildRecentKeyboard,
   buildRecentMessage,
+  applyBulkEntryEdit,
+  batchFingerprint,
+  buildBatchRows,
+  buildBulkAmountKeyboard,
+  buildBulkCallbackData,
+  buildBulkCategoryKeyboard,
+  buildBulkEditKeyboard,
+  buildBulkPreviewKeyboard,
+  buildBulkPreviewMessage,
+  buildBulkSummaryMessage,
+  buildUndoBatchCallbackData,
+  bulkTotals,
+  descriptionsSimilar,
+  findDuplicateIndexes,
+  normalizeBulkEntry,
+  selectBatchRows,
+  validateBulkExpenses,
   decidePendingEdit,
   formatChangeNote,
   paginateRecent,
@@ -228,15 +245,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0 }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0 }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0 }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -307,15 +324,22 @@ test("parser defaults to Luna with reasoning off and strict schema intact", () =
   assert.equal(format.type, "json_schema");
   assert.equal(format.json_schema.strict, true);
   assert.equal(format.json_schema.schema.additionalProperties, false);
+  assert.deepEqual([...format.json_schema.schema.required], ["expenses"]);
+  const expenses = format.json_schema.schema.properties.expenses;
+  assert.equal(expenses.type, "array");
+  assert.equal(expenses.minItems, 1);
+  // One past the 10-entry cap so overflow is detected, not truncated.
+  assert.equal(expenses.maxItems, 11);
+  assert.equal(expenses.items.additionalProperties, false);
   assert.deepEqual(
-    [...format.json_schema.schema.required],
+    [...expenses.items.required],
     [
       "subcategory", "category", "amount", "description", "merchant",
       "payment_method", "confidence", "date", "currency",
     ]
   );
   assert.deepEqual(
-    [...format.json_schema.schema.properties.category.enum],
+    [...expenses.items.properties.category.enum],
     [...VALID_CATEGORIES]
   );
 });
@@ -403,6 +427,7 @@ test("transaction ID callbacks round-trip within the 64-byte limit", () => {
         fingerprint: "abcd1234",
         subcategory: expectedBucket,
         category: "", field: "", value: "", origin: "", page: 0,
+        previewId: "", index: -1, batchId: "", batchFingerprint: "",
       }
     );
   }
@@ -509,6 +534,7 @@ test("edit callbacks round-trip within the 64-byte limit", () => {
     {
       action: "recent", rowNum: 0, transactionId: "", fingerprint: "",
       subcategory: "", category: "", field: "", value: "", origin: "", page: 2,
+      previewId: "", index: -1, batchId: "", batchFingerprint: "",
     }
   );
 });
@@ -634,4 +660,287 @@ test("paginateRecent clamps pages and labels entries", () => {
   assert.equal(kb[kb.length - 1][0].callback_data, "L:1");
   assert.match(buildRecentMessage(first), /page 1 of 3/);
   assert.match(buildRecentMessage(paginateRecent([], 0, 6)), /Nothing logged yet/);
+});
+
+const bulkEntry = (overrides) => ({
+  subcategory: "Variable Monthly Needs",
+  category: "Food & Drink",
+  amount: 1.5,
+  description: "Kopi",
+  merchant: "Toast Box",
+  payment_method: "DBS Visa",
+  confidence: 0.95,
+  date: "",
+  currency: "SGD",
+  ...overrides,
+});
+
+test("validateBulkExpenses normalises a mixed-bucket batch", () => {
+  const result = validateBulkExpenses({
+    expenses: [
+      bulkEntry({}),
+      bulkEntry({
+        subcategory: "Variable Monthly Wants",
+        category: "Entertainment",
+        amount: 20,
+        description: "Movie",
+        merchant: "",
+        payment_method: "",
+      }),
+      bulkEntry({
+        category: "Transport",
+        amount: 12.3,
+        description: "Grab",
+        merchant: "Grab",
+        date: "2026-12-19",
+      }),
+    ],
+  }, "2026-12-20");
+
+  assert.equal(result.ok, true);
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries[0].dateStr, "2026-12-20");
+  assert.equal(result.entries[2].dateStr, "2026-12-19");
+  assert.ok(result.entries.every((entry) => entry.error === ""));
+});
+
+test("validateBulkExpenses caps at 10 and rejects empty parses whole", () => {
+  const eleven = validateBulkExpenses(
+    { expenses: Array.from({ length: 11 }, () => bulkEntry({})) },
+    "2026-12-20"
+  );
+  assert.equal(eleven.ok, false);
+  assert.equal(eleven.entries.length, 0);
+  assert.match(eleven.message, /more than 10 entries/);
+
+  const ten = validateBulkExpenses(
+    { expenses: Array.from({ length: 10 }, () => bulkEntry({})) },
+    "2026-12-20"
+  );
+  assert.equal(ten.entries.length, 10);
+
+  assert.equal(validateBulkExpenses({ expenses: [] }, "2026-12-20").entries.length, 0);
+  assert.equal(validateBulkExpenses(null, "2026-12-20").entries.length, 0);
+  assert.equal(validateBulkExpenses({ amount: 5 }, "2026-12-20").entries.length, 0);
+});
+
+test("bulk validation is all-or-nothing with the bad entry identified", () => {
+  const result = validateBulkExpenses({
+    expenses: [
+      bulkEntry({}),
+      bulkEntry({ amount: null, description: "Mystery" }),
+      bulkEntry({ amount: 5, description: "Chicken rice" }),
+    ],
+  }, "2026-12-20");
+
+  assert.equal(result.ok, false);
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries[0].error, "");
+  assert.match(result.entries[1].error, /identify an amount/);
+  assert.equal(result.entries[2].error, "");
+  const totals = bulkTotals(result.entries);
+  assert.equal(totals.total, 6.5);
+  assert.deepEqual(
+    { ...totals.byBucket },
+    { "Variable Monthly Needs": 6.5 }
+  );
+  assert.equal(totals.validCount, 2);
+  assert.equal(totals.invalidCount, 1);
+});
+
+test("low confidence warns in bulk preview but still gates single entries", () => {
+  const bulk = validateBulkExpenses({
+    expenses: [bulkEntry({ confidence: 0.4 }), bulkEntry({ amount: 5 })],
+  }, "2026-12-20");
+  assert.equal(bulk.entries[0].error, "");
+  assert.match(bulk.entries[0].warning, /Low-confidence/);
+
+  const single = validateBulkExpenses(
+    { expenses: [bulkEntry({ confidence: 0.4 })] },
+    "2026-12-20"
+  );
+  assert.match(single.entries[0].error, /not confident/);
+});
+
+test("applyBulkEntryEdit fixes fields and revalidates", () => {
+  const bad = normalizeBulkEntry(
+    bulkEntry({ amount: null, currency: "USD" }), "2026-12-20", true
+  );
+  assert.notEqual(bad.error, "");
+
+  const fixed = applyBulkEntryEdit(bad, "amount", 12.5, "2026-12-20");
+  assert.equal(fixed.error, "");
+  assert.equal(fixed.amount, 12.5);
+  assert.equal(fixed.currency, "SGD");
+
+  const moved = applyBulkEntryEdit(fixed, "bucket", "Variable Monthly Wants", "2026-12-20");
+  assert.equal(moved.subcategory, "Variable Monthly Wants");
+
+  const dated = applyBulkEntryEdit(moved, "date", "2026-12-19", "2026-12-20");
+  assert.equal(dated.dateStr, "2026-12-19");
+  assert.equal(dated.error, "");
+});
+
+test("bulk preview message shows entries, totals, errors and duplicates", () => {
+  const { entries } = validateBulkExpenses({
+    expenses: [
+      bulkEntry({}),
+      bulkEntry({
+        subcategory: "Variable Monthly Wants",
+        category: "Entertainment",
+        amount: 20,
+        description: "Movie",
+        merchant: "",
+        payment_method: "",
+      }),
+      bulkEntry({ amount: null, description: "Mystery" }),
+    ],
+  }, "2026-12-20");
+  const message = buildBulkPreviewMessage(entries, [0], "2026-12-20");
+
+  assert.match(message, /Bulk log preview.*3 entries, nothing written yet/);
+  assert.match(message, /1\. <b>Kopi<\/b> — \$1\.50/);
+  assert.match(message, /Needs · Food &amp; Drink/);
+  assert.match(message, /looks like a duplicate/i);
+  assert.match(message, /identify an amount/);
+  assert.match(message, /Total: <b>\$21\.50<\/b>/);
+  assert.match(message, /1 entry need fixing/);
+});
+
+test("duplicate detection matches recent rows and siblings only", () => {
+  const { entries } = validateBulkExpenses({
+    expenses: [
+      bulkEntry({}),
+      bulkEntry({ amount: 5, description: "Chicken rice" }),
+      bulkEntry({ amount: 5, description: "Chicken rice set" }),
+    ],
+  }, "2026-12-20");
+  const recent = [{
+    date: "2026-12-20",
+    amount: 1.5,
+    description: "Kopi O",
+  }];
+
+  assert.equal(descriptionsSimilar("Chicken rice", "Chicken rice set"), true);
+  assert.equal(descriptionsSimilar("Kopi", "Grab ride"), false);
+  assert.deepEqual([...findDuplicateIndexes(entries, recent)], [0, 1, 2]);
+  assert.deepEqual([...findDuplicateIndexes([entries[0]], [])], []);
+});
+
+test("batch rows share the batch ID and undo selects exactly them", () => {
+  const { entries } = validateBulkExpenses({
+    expenses: [bulkEntry({}), bulkEntry({ amount: 5, description: "Chicken rice" })],
+  }, "2026-12-20");
+  const logged = entries.map((entry, i) => ({
+    ...entry,
+    transactionId: `txn-${i}`,
+    fingerprint: `fp00000${i}`,
+  }));
+  const rows = buildBatchRows(logged, "batch-1");
+
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((row) => row[10] === "batch-1"));
+  assert.deepEqual(rows.map((row) => row[9]), ["txn-0", "txn-1"]);
+  assert.ok(rows.every((row) => row[8] === ""));
+
+  const snapshots = [
+    { batchId: "batch-1", transactionId: "txn-0", fingerprint: "fp000000" },
+    { batchId: "other", transactionId: "txn-x", fingerprint: "fp000009" },
+    { batchId: "batch-1", transactionId: "txn-1", fingerprint: "fp000001" },
+  ];
+  const selected = selectBatchRows(snapshots, "batch-1");
+  assert.deepEqual(selected.map((row) => row.transactionId), ["txn-0", "txn-1"]);
+  assert.equal(batchFingerprint(selected), batchFingerprint(logged));
+  assert.notEqual(
+    batchFingerprint(selected),
+    batchFingerprint([{ transactionId: "txn-0", fingerprint: "changed0" }])
+  );
+});
+
+test("bulk summary shows bucket totals and remaining budget", () => {
+  const { entries } = validateBulkExpenses({
+    expenses: [
+      bulkEntry({}),
+      bulkEntry({
+        subcategory: "Variable Monthly Wants",
+        category: "Entertainment",
+        amount: 20,
+        description: "Movie",
+      }),
+    ],
+  }, "2026-12-20");
+  const message = buildBulkSummaryMessage(entries, {
+    "Variable Monthly Needs": { remaining: 100, quotaText: "🎯 quota" },
+    "Variable Monthly Wants": { remaining: -5, quotaText: "" },
+  });
+
+  assert.match(message, /Batch logged.*2 entries, total <b>\$21\.50<\/b>/);
+  assert.match(message, /Needs:<\/b> \$1\.50 logged · \$100\.00 remaining/);
+  assert.match(message, /Wants:<\/b> \$20\.00 logged · -\$5\.00 remaining \(over budget\)/);
+  assert.match(message, /\/recent/);
+});
+
+test("bulk and undo callbacks round-trip within the 64-byte limit", () => {
+  const previewId = "abcd1234";
+  const cases = [
+    ["bulkConfirm", undefined, undefined, { action: "bulkConfirm", index: -1 }],
+    ["bulkCancel", undefined, undefined, { action: "bulkCancel", index: -1 }],
+    ["bulkEdit", 9, undefined, { action: "bulkEdit", index: 9 }],
+    ["bulkRemove", 0, undefined, { action: "bulkRemove", index: 0 }],
+    ["bulkField", 2, "a", { action: "bulkField", index: 2, field: "amount" }],
+    ["bulkSetBucket", 2, "w", { action: "bulkSetBucket", subcategory: "Variable Monthly Wants" }],
+    ["bulkSetCategory", 2, "4", { action: "bulkSetCategory", category: "Entertainment" }],
+    ["bulkAmountAdjust", 2, "u", { action: "bulkAmountAdjust", value: "u" }],
+    ["bulkBack", 2, "m", { action: "bulkBack", value: "m" }],
+    ["bulkBack", 2, undefined, { action: "bulkBack", value: "" }],
+  ];
+
+  for (const [action, index, arg, expected] of cases) {
+    const data = buildBulkCallbackData(previewId, action, index, arg);
+    assert.ok(Buffer.byteLength(data, "utf8") <= 64, data);
+    const parsed = parseCallbackData(data);
+    assert.equal(parsed.previewId, previewId, data);
+    for (const [key, value] of Object.entries(expected)) {
+      assert.equal(parsed[key], value, `${data} ${key}`);
+    }
+  }
+
+  const undo = buildUndoBatchCallbackData(TXN_ID, "abcd1234");
+  assert.ok(Buffer.byteLength(undo, "utf8") <= 64);
+  const parsedUndo = parseCallbackData(undo);
+  assert.equal(parsedUndo.action, "undoBatch");
+  assert.equal(parsedUndo.batchId, TXN_ID);
+  assert.equal(parsedUndo.batchFingerprint, "abcd1234");
+
+  assert.equal(parseCallbackData(`P:${previewId}:c:0`), null);
+  assert.equal(parseCallbackData(`P:${previewId}:e:10`), null);
+  assert.equal(parseCallbackData(`P:${previewId}:f:0:z`), null);
+  assert.equal(parseCallbackData(`P:${previewId}:G:0:d`), null);
+  assert.equal(parseCallbackData(`U:${TXN_ID}`), null);
+});
+
+test("bulk keyboards offer per-entry edit/remove and confirm/cancel", () => {
+  const { entries } = validateBulkExpenses({
+    expenses: [bulkEntry({}), bulkEntry({ amount: 5, description: "Chicken rice" })],
+  }, "2026-12-20");
+  const preview = buildBulkPreviewKeyboard("abcd1234", entries);
+  assert.equal(preview.length, 3);
+  assert.equal(preview[0][0].callback_data, "P:abcd1234:e:0");
+  assert.equal(preview[0][1].callback_data, "P:abcd1234:r:0");
+  assert.equal(preview[2][0].callback_data, "P:abcd1234:c");
+  assert.equal(preview[2][1].callback_data, "P:abcd1234:x");
+
+  const menu = buildBulkEditKeyboard("abcd1234", 1);
+  assert.ok(menu.flat().some((b) => b.callback_data === "P:abcd1234:f:1:a"));
+  assert.ok(menu.flat().some((b) => b.callback_data === "P:abcd1234:r:1"));
+
+  const categories = buildBulkCategoryKeyboard("abcd1234", 0, "Food & Drink");
+  assert.match(categories[0][0].text, /^✓ Food$/);
+
+  const amount = buildBulkAmountKeyboard("abcd1234", 0);
+  assert.equal(amount[0][0].callback_data, "P:abcd1234:A:0:m");
+
+  for (const kb of [preview, menu, categories, amount]) {
+    assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
+  }
 });

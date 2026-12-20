@@ -1,7 +1,8 @@
 # Kiap Moolah
 
 AI Telegram budget bot for Singapore spending. Send it an expense as text
-("Kopi $1.50 DBS Visa") or a PayNow/bank screenshot; it parses the amount,
+("Kopi $1.50 DBS Visa"), several expenses in one bulk message, or a
+PayNow/bank screenshot; it parses the amount,
 merchant, payment method, budget bucket and category with OpenAI, appends a row to a
 Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, edit any field, confirm, undo, or look up the
@@ -23,17 +24,31 @@ Audit findings and planned improvements are tracked in
    are checked before anything else happens.
 3. Text, or a downloaded photo, goes to OpenAI (`gpt-6-luna`, with
    `reasoning_effort: "none"` so extraction spends no thinking tokens)
-   which returns strict-schema JSON: `subcategory`, `category`, `amount`,
-   `description`, `merchant`, `payment_method`, `confidence`, `date`,
-   `currency`. `gpt-4o-mini` shuts down on 14 Jan 2027; Luna is its named
-   replacement.
-4. The expense is appended to the tracker tab under a script lock with a
-   UUID transaction ID, and the reply message carries inline buttons
-   (reclassify / edit / confirm / undo / MCC) that find the row by transaction ID
-   via callback queries. Older row-number buttons already in chats still
-   work, guarded by a row fingerprint. An MCC lookup persists the MCC to
-   the row.
-5. Editing: tap **Edit** on a logged-expense message, or send `/recent`
+   which returns strict-schema JSON with an `expenses` array; each entry
+   has `subcategory`, `category`, `amount`, `description`, `merchant`,
+   `payment_method`, `confidence`, `date`, `currency`. `gpt-4o-mini`
+   shuts down on 14 Jan 2027; Luna is its named replacement.
+4. A single expense is appended to the tracker tab under a script lock
+   with a UUID transaction ID, and the reply message carries inline
+   buttons (reclassify / edit / confirm / undo / MCC) that find the row
+   by transaction ID via callback queries. Older row-number buttons
+   already in chats still work, guarded by a row fingerprint. An MCC
+   lookup persists the MCC to the row.
+5. Bulk logging: several expenses in one message, one per line or
+   comma/semicolon-separated ("Kopi 1.50, Grab 12.30 DBS Visa"), up to
+   10 entries. A payment method or date mentioned once applies to all
+   entries unless overridden. Nothing is written until the preview is
+   confirmed: the preview lists each entry with bucket/category, totals
+   by bucket, duplicate warnings, and per-entry Edit/Remove buttons
+   (same field edits as a logged expense, applied to the preview).
+   Confirm all validates every entry and appends all rows under one
+   lock sharing a Batch ID in column K, or writes nothing if an entry
+   still needs fixing. The summary message has Undo batch, which
+   deletes exactly that batch's rows and refuses if they have changed.
+   Previews expire after 5 minutes; a fresh expense or command does not
+   swallow the preview, and `/cancel` cancels it. A receipt photo is
+   one entry at its total, never split into line items.
+6. Editing: tap **Edit** on a logged-expense message, or send `/recent`
    (alias `/edit`) and tap an entry from the paginated list. Amount has
    -1/+1/custom, bucket and category are button choices, and description,
    date, payment method and merchant use a ForceReply prompt. Prompts
@@ -43,7 +58,7 @@ Audit findings and planned improvements are tracked in
    edit re-checks the transaction ID, row fingerprint and previous value
    under lock before writing, then updates the original message in place
    with a before -> after note and refreshed budget.
-6. Budget stats come from a dashboard tab; the daily summary is a
+7. Budget stats come from a dashboard tab; the daily summary is a
    time-driven trigger (`sendDailySummary`).
 
 Buckets are exactly three: `Variable Monthly Needs`,
@@ -70,7 +85,7 @@ Tracker tab, one expense per row, header in row 1:
 | H | Merchant |
 | I | MCC (filled in when an MCC lookup succeeds) |
 | J | Transaction ID (UUID, stable identity for buttons) |
-| K | Batch ID (blank for single entries; reserved for bulk logging) |
+| K | Batch ID (shared by bulk-logged entries; blank for single entries) |
 
 Columns G-K are append-only schema v2; A-F are unchanged so dashboard
 formulas keep working. Historical rows keep blank category/merchant/MCC/
@@ -141,10 +156,10 @@ each production deploy. The workflow lives in
 `.github/workflows/deploy.yml` and supersedes the older test-only
 `ci.yml`.
 
-**Current state:** the Actions deploy job is temporarily disabled
-(`false &&` on its condition, PR #12) because the `CLASPRC_JSON` secret
-copy is not recognised by clasp. Until that secret is fixed and the job
-re-enabled, deploy locally with clasp (below).
+**Current state:** the Actions deploy job is enabled and working. The
+`CLASPRC_JSON` secret must hold the contents of `~/.clasprc.json` (the
+OAuth credential from `clasp login`), not `.clasp.json` (the project
+config, which the workflow generates itself from `SCRIPT_ID`).
 
 ### One-time setup
 
@@ -181,17 +196,16 @@ re-enabled, deploy locally with clasp (below).
 
 ### Deploying
 
-While the Actions deploy job is disabled, deploy locally after merging:
+Merge to `main` (or run the workflow manually), then approve the
+`production` environment prompt: Actions runs tests, `clasp push`, then
+updates the existing deployment in place.
+
+Local equivalent, if Actions is unavailable:
 
 ```sh
 git checkout main && git pull
 DEPLOYMENT_ID=<id> npm run deploy
 ```
-
-Once the `CLASPRC_JSON` secret is fixed and the deploy job re-enabled,
-merging to `main` (or running the workflow manually) and approving the
-`production` environment prompt runs tests, `clasp push`, then updates
-the existing deployment.
 
 After the first CD deploy, send `/start` and a $0 test expense in
 Telegram and check the sheet. Re-run `setTelegramWebhook()` and
