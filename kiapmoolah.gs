@@ -43,6 +43,7 @@ const ALLOWED_CHAT_IDS = getConfig_("ALLOWED_CHAT_IDS", "YOUR_CHAT_ID")
 // Sheet Tab Names
 const DASHBOARD_TAB = getConfig_("DASHBOARD_TAB", "DASHBOARD_SHEET_NAME");
 const TRACKER_TAB = getConfig_("TRACKER_TAB", "TRACKER_SHEET_NAME");
+const TEMPLATES_TAB = getConfig_("TEMPLATES_TAB", "Templates");
 
 const MCC_API_URL = getConfig_("MCC_API_URL", "YOUR_MCC_CHECKER_SERVICE_URL");
 
@@ -71,6 +72,11 @@ const EDIT_PENDING_TTL_SECONDS = 300; // ForceReply edit prompts expire after 5 
 const BULK_MAX_ENTRIES = 10;
 const BULK_PREVIEW_TTL_SECONDS = 300; // Bulk previews expire after 5 minutes
 const RECENT_PAGE_SIZE = 6;
+const TEMPLATE_MAX = 20;
+const TEMPLATE_HEADERS = [
+  "Name", "Amount", "Description", "Bucket", "Category",
+  "Payment Method", "Merchant", "Template ID"
+];
 const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
 const UPDATE_PROCESSING_STALE_MS = 120000;
 const TIME_ZONE = "Asia/Singapore";
@@ -212,7 +218,9 @@ function handleTelegramUpdate_(data) {
 
     if (pendingDecision === "cancel") {
       clearPendingEdit_(chatId);
-      sendTelegramMessage(chatId, "✏️ Edit cancelled.");
+      sendTelegramMessage(chatId, pendingEdit && pendingEdit.kind === "templateName"
+        ? "⭐ Template save cancelled."
+        : "✏️ Edit cancelled.");
       return;
     }
 
@@ -220,7 +228,9 @@ function handleTelegramUpdate_(data) {
       clearPendingEdit_(chatId);
       sendTelegramMessage(
         chatId,
-        "⚠️ That edit prompt expired, so I didn't change anything. Tap Edit again."
+        pendingEdit && pendingEdit.kind === "templateName"
+          ? "⚠️ That template prompt expired, so I didn't save anything. Tap Save template again."
+          : "⚠️ That edit prompt expired, so I didn't change anything. Tap Edit again."
       );
       return;
     }
@@ -279,10 +289,39 @@ function handleTelegramUpdate_(data) {
       return;
     }
 
+    if (command === "templates") {
+      const arg = singleLine(textPrompt.replace(/^\/\S+/, "")).toLowerCase();
+      sendTemplatesList_(chatId, arg === "manage", 0);
+      return;
+    }
+
+    if (command === "template" || command === "t") {
+      const name = singleLine(textPrompt.replace(/^\/\S+/, ""));
+      const template = name ? findTemplateByName(loadTemplates_(), name) : null;
+
+      if (!template) {
+        sendTelegramMessage(
+          chatId,
+          "⚠️ No template called <b>" + escapeHtml(name || "(blank)") +
+            "</b>. Send /templates to see yours."
+        );
+        return;
+      }
+
+      logCopiedExpense_(chatId, template, "<b>⭐ Logged from template " +
+        escapeHtml(template.name) + "!</b>");
+      return;
+    }
+
+    if (command === "again" || command === "repeat") {
+      repeatLastExpense_(chatId);
+      return;
+    }
+
     if (command && command !== "start") {
       sendTelegramMessage(
         chatId,
-        "⚠️ That command isn't supported yet. Try /help, /budget, /today, /summary, /recent or /undo."
+        "⚠️ That command isn't supported yet. Try /help, /budget, /templates, /again, /today, /summary, /recent or /undo."
       );
       return;
     }
@@ -297,10 +336,24 @@ function handleTelegramUpdate_(data) {
         `3️⃣ <b>Snap a pic:</b> Send any PayNow or bank screenshot.\n\n` +
         `I'll do the math and let you know your daily quota. Try sending your first expense now!\n\n` +
         `Wrong amount or category? Tap <b>Edit</b> on the logged message, or send /recent to fix an older entry.\n` +
-        `Send /budget for pace, projection and category breakdown.`;
+        `Send /budget for pace, projection and category breakdown.\n` +
+        `Tap <b>Save template</b> on a logged expense to reuse it from /templates, or send /again to repeat the last entry.`;
 
       sendTelegramMessage(chatId, welcomeMsg);
       return;
+    }
+
+    // Quick template log: the whole message is exactly a template name
+    // (case-insensitive). Anything with extra words or an amount falls
+    // through to the normal parser, so a real expense is never hijacked.
+    if (textPrompt && !message.photo && !message.document) {
+      const quickTemplate = decideQuickTemplateLog(textPrompt, loadTemplates_());
+
+      if (quickTemplate) {
+        logCopiedExpense_(chatId, quickTemplate,
+          "<b>⭐ Logged from template " + escapeHtml(quickTemplate.name) + "!</b>");
+        return;
+      }
     }
 
     // Handle photo uploads and image documents. Use the largest photo
@@ -492,6 +545,34 @@ function handleCallbackQuery(callback) {
     return;
   }
 
+  if (parsedAction.action === "templates" ||
+      parsedAction.action === "templatesManage") {
+    answerCallbackQuery(callbackId);
+    sendTemplatesList_(chatId, parsedAction.action === "templatesManage", messageId);
+    return;
+  }
+
+  if (parsedAction.action === "templateUse") {
+    const template = loadTemplates_().filter(
+      item => item.id === parsedAction.templateId
+    )[0];
+    answerCallbackQuery(callbackId, template ? "" : "⚠️ That template is gone.");
+    if (template) {
+      logCopiedExpense_(chatId, template,
+        "<b>⭐ Logged from template " + escapeHtml(template.name) + "!</b>");
+    }
+    return;
+  }
+
+  if (parsedAction.action === "templateDelete") {
+    const deleted = deleteTemplate_(parsedAction.templateId);
+    answerCallbackQuery(
+      callbackId, deleted ? "🗑️ Template deleted." : "⚠️ That template is gone."
+    );
+    sendTemplatesList_(chatId, true, messageId);
+    return;
+  }
+
   if (parsedAction.action === "budget") {
     answerCallbackQuery(callbackId);
     sendBudget_(chatId, parsedAction.view, messageId);
@@ -629,7 +710,11 @@ function handleCallbackQuery(callback) {
   const page = parsedAction.page || 0;
   const backPage = origin === "l" ? page : undefined;
 
-  if (parsedAction.action === "mcc") {
+  if (parsedAction.action === "saveTemplate") {
+    promptForTemplateName_(chatId, messageId, snapshot, origin, page, "", null);
+  } else if (parsedAction.action === "repeat") {
+    logCopiedExpense_(chatId, snapshot, "<b>🔁 Repeated expense!</b>");
+  } else if (parsedAction.action === "mcc") {
     const results = lookupMcc(merchant || snapshot.description);
     const mccText = formatMccResults(results);
     const mccToPersist = chooseMccToPersist(results);
@@ -869,6 +954,11 @@ function promptForEdit_(chatId, messageId, snapshot, field, origin, page, errorT
 }
 
 function handlePendingEditReply_(chatId, message, pending) {
+  if (pending.kind === "templateName") {
+    handleTemplateNameReply_(chatId, message, pending);
+    return;
+  }
+
   if (pending.kind === "bulk") {
     handleBulkPromptReply_(chatId, message, pending);
     return;
@@ -918,6 +1008,305 @@ function handlePendingEditReply_(chatId, message, pending) {
     collectBudgetAlerts_(alertDeltasForChange(result.before, snapshot, todaySg()))
   );
   editTelegramMessage(chatId, pending.promptMessageId, "✅ " + changeNote);
+}
+
+// ==============================================================================
+// Quick templates + repeat-last.
+//
+// Templates live in their own sheet tab (TEMPLATES_TAB, default
+// "Templates"), auto-created with headers on first save, so Steve never
+// has to change the sheet by hand and can inspect or edit templates in
+// Sheets. Tracker and dashboard tabs are never touched. A sheet tab was
+// chosen over Script Properties JSON: visible, editable, and no size
+// ceiling worries at the 20-template cap.
+// ==============================================================================
+function getTemplatesSheet_(ss, create) {
+  let sheet = ss.getSheetByName(TEMPLATES_TAB);
+
+  if (!sheet && create) {
+    sheet = ss.insertSheet(TEMPLATES_TAB);
+    sheet.getRange(1, 1, 1, TEMPLATE_HEADERS.length)
+      .setValues([TEMPLATE_HEADERS]);
+    SpreadsheetApp.flush();
+  } else if (sheet && create && !singleLine(sheet.getRange(1, 1).getValue())) {
+    sheet.getRange(1, 1, 1, TEMPLATE_HEADERS.length)
+      .setValues([TEMPLATE_HEADERS]);
+    SpreadsheetApp.flush();
+  }
+
+  return sheet;
+}
+
+function readTemplatesFromSheet_(sheet) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  return sheet
+    .getRange(2, 1, sheet.getLastRow() - 1, TEMPLATE_HEADERS.length)
+    .getValues()
+    .map((values, index) => templateFromRow(values, index + 2))
+    .filter(template => template.name);
+}
+
+// Never throws into the expense path: a templates read failure just
+// means no quick-log match and the normal parser handles the message.
+function loadTemplates_() {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    return readTemplatesFromSheet_(getTemplatesSheet_(ss, false));
+  } catch (err) {
+    Logger.log("Templates read failed: " + err.toString());
+    return [];
+  }
+}
+
+function sendTemplatesList_(chatId, manage, messageId) {
+  const templates = loadTemplates_();
+  const text = buildTemplatesMessage(templates, manage);
+  const keyboard = buildTemplatesKeyboard(templates, manage);
+
+  if (messageId) {
+    editTelegramMessage(chatId, messageId, text, keyboard);
+  } else {
+    telegramApi_("sendMessage", {
+      chat_id: chatId,
+      text: text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  }
+}
+
+// Saves (or updates, when the name already exists) one template under
+// lock. Returns { ok, updated, message }.
+function saveTemplate_(template) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = getTemplatesSheet_(ss, true);
+    const existing = readTemplatesFromSheet_(sheet);
+    const plan = planTemplateSave(existing, template);
+
+    if (!plan.ok) return plan;
+
+    const row = buildTemplateRow(plan.template);
+
+    if (plan.action === "update") {
+      sheet.getRange(plan.rowNum, 1, 1, row.length).setValues([row]);
+    } else {
+      sheet.appendRow(row);
+    }
+
+    SpreadsheetApp.flush();
+    return { ok: true, updated: plan.action === "update", message: "" };
+  } catch (err) {
+    Logger.log("Template save failed: " + err.toString());
+    return { ok: false, updated: false, message: "Couldn't save that template. Please try again." };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+function deleteTemplate_(templateId) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = getTemplatesSheet_(ss, false);
+    const template = readTemplatesFromSheet_(sheet)
+      .filter(item => item.id === templateId)[0];
+
+    if (!template) return false;
+
+    sheet.deleteRow(template.rowNum);
+    SpreadsheetApp.flush();
+    return true;
+  } catch (err) {
+    Logger.log("Template delete failed: " + err.toString());
+    return false;
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// ForceReply prompt for the template name, reusing the pending-edit
+// state machine (kind "templateName"): only a reply to the prompt
+// counts, /cancel cancels, anything else clears it and is handled
+// normally, expiry fails safe.
+function promptForTemplateName_(chatId, messageId, snapshot, origin, page, errorText, existingPending) {
+  const text =
+    (errorText ? "⚠️ " + errorText + "\n\n" : "") +
+    "⭐ Send a name for this template (<b>" +
+    escapeHtml(singleLine(snapshot.description)) + "</b> · " +
+    formatMoney(snapshot.amount) + "), e.g. kopi." +
+    "\nThen log it anytime by sending just that name, /t kopi, or tapping it in /templates." +
+    "\nReply to this message. /cancel to cancel; expires in 5 minutes.";
+  const result = telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML",
+    reply_markup: {
+      force_reply: true,
+      input_field_placeholder: "Template name"
+    }
+  });
+
+  if (!result || !result.result || !result.result.message_id) {
+    clearPendingEdit_(chatId);
+    sendTelegramMessage(chatId, "⚠️ Couldn't start that. Tap Save template again.");
+    return;
+  }
+
+  savePendingEdit_(chatId, {
+    kind: "templateName",
+    field: "templateName",
+    origin: origin,
+    page: page,
+    messageId: messageId,
+    promptMessageId: result.result.message_id,
+    description: snapshot.description,
+    snapshot: {
+      description: snapshot.description,
+      subcategory: snapshot.subcategory,
+      amount: snapshot.amount,
+      category: snapshot.category || "",
+      paymentMethod: snapshot.paymentMethod || "",
+      merchant: snapshot.merchant || ""
+    },
+    expiresAt: existingPending
+      ? existingPending.expiresAt
+      : Date.now() + EDIT_PENDING_TTL_SECONDS * 1000
+  });
+}
+
+function handleTemplateNameReply_(chatId, message, pending) {
+  const validation = validateTemplateName(message.text || message.caption || "");
+
+  if (!validation.ok) {
+    promptForTemplateName_(
+      chatId, pending.messageId, pending.snapshot,
+      pending.origin, pending.page, validation.message, pending
+    );
+    return;
+  }
+
+  const template = templateFromSnapshot(
+    pending.snapshot, validation.name,
+    Utilities.getUuid().replace(/-/g, "").slice(0, 8)
+  );
+  const result = saveTemplate_(template);
+  clearPendingEdit_(chatId);
+
+  if (!result.ok) {
+    editTelegramMessage(chatId, pending.promptMessageId, "⚠️ " + result.message);
+    return;
+  }
+
+  editTelegramMessage(
+    chatId, pending.promptMessageId,
+    "⭐ Template <b>" + escapeHtml(validation.name) + "</b> " +
+      (result.updated ? "updated" : "saved") +
+      ". Send <b>" + escapeHtml(validation.name) +
+      "</b> anytime to log it again, or see /templates."
+  );
+}
+
+// Logs a copy of an existing entry/template today: same validation,
+// lock, alerts and confirmation buttons as a parsed expense. The new
+// row gets a fresh transaction ID and a blank MCC/batch.
+function logCopiedExpense_(chatId, source, header) {
+  const fields = copiedExpenseFields(source);
+  const validation = validateParsedExpense({
+    amount: fields.amount,
+    subcategory: fields.subcategory,
+    category: fields.category,
+    currency: "SGD",
+    confidence: 1,
+    date: ""
+  }, todaySg());
+
+  if (!validation.ok) {
+    sendTelegramMessage(
+      chatId,
+      "⚠️ That entry can't be logged as-is (" +
+        escapeHtml(validation.message.replace(/^⚠️\s*/, "")) +
+        ") Edit it first, then try again."
+    );
+    return;
+  }
+
+  const lock = LockService.getScriptLock();
+  let transactionId = "";
+  let rowFingerprint = "";
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!trackerSheet) throw new Error("Tracker tab not found: " + TRACKER_TAB);
+
+    transactionId = Utilities.getUuid();
+    trackerSheet.appendRow(buildTrackerRow({
+      dateStr: validation.dateStr,
+      subcategory: fields.subcategory,
+      category: validation.category,
+      amount: validation.amount,
+      description: fields.description,
+      merchant: fields.merchant,
+      paymentMethod: fields.paymentMethod,
+      transactionId: transactionId,
+      batchId: ""
+    }));
+    SpreadsheetApp.flush();
+    rowFingerprint = fingerprintRow(
+      validation.dateStr, fields.subcategory, validation.amount,
+      sanitizeSheetCell(fields.description),
+      sanitizeSheetCell(fields.paymentMethod)
+    );
+  } catch (err) {
+    Logger.log("Copied expense write failed: " + err.toString());
+    sendTelegramMessage(chatId, "⚠️ Couldn't save that expense. Please try again.");
+    return;
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+
+  let replyMsg = buildLoggedMessage(
+    header, fields.description, fields.subcategory, validation.amount,
+    fields.merchant, "", fields.paymentMethod, validation.category,
+    validation.dateStr
+  );
+  const alerts = collectBudgetAlerts_(alertDeltasForChange(null, {
+    date: validation.dateStr,
+    subcategory: fields.subcategory,
+    amount: validation.amount
+  }, todaySg()));
+
+  if (alerts) replyMsg += "\n\n" + alerts;
+
+  sendTelegramWithButtons(chatId, replyMsg, transactionId, rowFingerprint);
+}
+
+function repeatLastExpense_(chatId) {
+  const selection = selectRepeatEntry(getRecentEntries_());
+
+  if (!selection) {
+    sendTelegramMessage(chatId, "⚠️ Nothing to repeat yet. Log an expense first.");
+    return;
+  }
+
+  logCopiedExpense_(
+    chatId, selection.entry,
+    selection.wasBatch
+      ? "<b>🔁 Repeated expense!</b>\nThat was the last row of a bulk batch, so I repeated just that entry."
+      : "<b>🔁 Repeated expense!</b>"
+  );
 }
 
 // ==============================================================================
@@ -1618,6 +2007,10 @@ function persistMcc_(parsedAction, snapshot, mcc) {
 //   P:<previewId>:<B|G|A>:<index>:<arg>    bulk set bucket/category/amount
 //   P:<previewId>:k:<index>[:m]            bulk back to preview / entry menu
 //   U:<batchId>:<batchFingerprint>         undo whole batch
+//   s:<ref>:<fingerprint>:<origin>         save as template (name prompt)
+//   y:<ref>:<fingerprint>:<origin>         repeat this entry today
+//   T:list | T:manage                      templates list / manage view
+//   T:<templateId>:<u|d>                   use / delete template
 // <origin> is o<page> from the logged message or l<page> from /recent,
 // so Back and post-edit keyboards return to the right place.
 // Legacy row-number buttons already sitting in chats keep working:
@@ -1626,7 +2019,7 @@ function persistMcc_(parsedAction, snapshot, mcc) {
 const CALLBACK_ACTIONS = {
   c: "confirm", d: "delete", m: "mcc", r: "reclass", e: "edit",
   f: "field", B: "setBucket", G: "setCategory", A: "amountAdjust",
-  k: "back", x: "cancelEdit"
+  k: "back", x: "cancelEdit", s: "saveTemplate", y: "repeat"
 };
 const CALLBACK_BUCKETS = {
   n: "Variable Monthly Needs",
@@ -1706,12 +2099,18 @@ function buildUndoBatchCallbackData(batchId, fingerprint) {
   return `U:${batchId}:${fingerprint}`;
 }
 
+function buildTemplateCallbackData(action, templateId) {
+  if (action === "templates") return "T:list";
+  if (action === "templatesManage") return "T:manage";
+  return `T:${templateId}:${action === "templateUse" ? "u" : "d"}`;
+}
+
 function emptyCallback_() {
   return {
     action: "", rowNum: 0, transactionId: "", fingerprint: "",
     subcategory: "", category: "", field: "", value: "",
     origin: "", page: 0, previewId: "", index: -1, view: "",
-    batchId: "", batchFingerprint: ""
+    batchId: "", batchFingerprint: "", templateId: ""
   };
 }
 
@@ -1723,6 +2122,23 @@ function parseCallbackData(data) {
     const parsed = emptyCallback_();
     parsed.action = "budget";
     parsed.view = budget[1];
+    return parsed;
+  }
+
+  const templateList = text.match(/^T:(list|manage)$/);
+
+  if (templateList) {
+    const parsed = emptyCallback_();
+    parsed.action = templateList[1] === "list" ? "templates" : "templatesManage";
+    return parsed;
+  }
+
+  const templateAction = text.match(/^T:([0-9a-f]{8}):([ud])$/);
+
+  if (templateAction) {
+    const parsed = emptyCallback_();
+    parsed.action = templateAction[2] === "u" ? "templateUse" : "templateDelete";
+    parsed.templateId = templateAction[1];
     return parsed;
   }
 
@@ -1828,7 +2244,8 @@ function parseCallbackData(data) {
     } else if (action === "reclass") {
       if (!CALLBACK_BUCKETS[arg] || origin) return null;
       parsed.subcategory = CALLBACK_BUCKETS[arg];
-    } else if (action === "edit") {
+    } else if (action === "edit" || action === "saveTemplate" ||
+        action === "repeat") {
       if (arg || !origin) return null;
     } else if (action === "field") {
       if (!EDIT_FIELD_CODES[arg] || !origin) return null;
@@ -2390,6 +2807,190 @@ function resolveExpenseDate(parserDate, todayStr) {
   const ageMs = Date.parse(todayStr + "T00:00:00Z") - date.getTime();
 
   return ageMs <= 370 * 24 * 60 * 60 * 1000 ? value : null;
+}
+
+// ==============================================================================
+// Template pure helpers: naming, row mapping, save planning, quick-log
+// matching and repeat selection. All unit-tested.
+// ==============================================================================
+function normalizeTemplateName(name) {
+  return singleLine(name).toLowerCase();
+}
+
+// Names are typed back verbatim to quick-log, so keep them short and
+// unambiguous: no leading slash (that reads as a command), no pure
+// number (that reads as an amount).
+function validateTemplateName(name) {
+  const cleaned = singleLine(name);
+
+  if (!cleaned) {
+    return { ok: false, message: "Send a name for the template, e.g. kopi." };
+  }
+
+  if (cleaned.length > 40) {
+    return { ok: false, message: "Keep the name under 40 characters." };
+  }
+
+  if (cleaned.charAt(0) === "/" || /^[\d\s.,$]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      message: "That name would clash with a command or amount. Try e.g. kopi."
+    };
+  }
+
+  return { ok: true, name: cleaned };
+}
+
+function templateFromSnapshot(snapshot, name, id) {
+  return {
+    id: id || "",
+    name: singleLine(name),
+    amount: Number(snapshot.amount),
+    description: singleLine(snapshot.description) || "Expense",
+    subcategory: snapshot.subcategory || "",
+    category: singleLine(snapshot.category) || "Other",
+    paymentMethod: singleLine(snapshot.paymentMethod),
+    merchant: singleLine(snapshot.merchant)
+  };
+}
+
+function buildTemplateRow(template) {
+  return [
+    sanitizeSheetCell(template.name),
+    template.amount,
+    sanitizeSheetCell(template.description),
+    sanitizeSheetCell(template.subcategory),
+    sanitizeSheetCell(template.category),
+    sanitizeSheetCell(template.paymentMethod),
+    sanitizeSheetCell(template.merchant),
+    sanitizeSheetCell(template.id)
+  ];
+}
+
+function templateFromRow(values, rowNum) {
+  return {
+    rowNum: rowNum,
+    name: singleLine(values[0]),
+    amount: parseFloat(values[1]),
+    description: singleLine(values[2]),
+    subcategory: singleLine(values[3]),
+    category: singleLine(values[4]),
+    paymentMethod: singleLine(values[5]),
+    merchant: singleLine(values[6]),
+    id: singleLine(values[7])
+  };
+}
+
+function findTemplateByName(templates, name) {
+  const wanted = normalizeTemplateName(name);
+  if (!wanted) return null;
+  return (templates || []).filter(
+    template => normalizeTemplateName(template.name) === wanted
+  )[0] || null;
+}
+
+// Saving an existing name updates that template in place (keeping its
+// ID and row); a new name appends, subject to the cap. Names are unique
+// case-insensitively.
+function planTemplateSave(existing, template) {
+  const match = findTemplateByName(existing, template.name);
+
+  if (match) {
+    return {
+      ok: true,
+      action: "update",
+      rowNum: match.rowNum,
+      template: Object.assign({}, template, { id: match.id || template.id })
+    };
+  }
+
+  if ((existing || []).length >= TEMPLATE_MAX) {
+    return {
+      ok: false,
+      message: "You already have " + TEMPLATE_MAX +
+        " templates. Delete one in /templates manage first."
+    };
+  }
+
+  return { ok: true, action: "insert", rowNum: 0, template: template };
+}
+
+// Quick-log fires only when the entire message is exactly a template
+// name. "kopi 2.00" or "kopi please" is a normal expense parse.
+function decideQuickTemplateLog(text, templates) {
+  const cleaned = singleLine(text);
+  if (!cleaned || cleaned.charAt(0) === "/") return null;
+  return findTemplateByName(templates, cleaned);
+}
+
+// Fields copied into a fresh log from a template or an existing entry.
+// A blank historical category logs as Other rather than failing.
+function copiedExpenseFields(source) {
+  return {
+    description: singleLine(source.description) || "Expense",
+    subcategory: source.subcategory || "",
+    amount: Number(source.amount),
+    category: isValidCategory(source.category) ? source.category : "Other",
+    paymentMethod: singleLine(source.paymentMethod),
+    merchant: singleLine(source.merchant)
+  };
+}
+
+// Entries arrive latest-first. Repeat copies the single most recent
+// row; wasBatch flags when that row came from a bulk batch.
+function selectRepeatEntry(entries) {
+  const entry = (entries || []).filter(item =>
+    item && singleLine(item.description) && Number.isFinite(Number(item.amount))
+  )[0];
+
+  if (!entry) return null;
+  return { entry: entry, wasBatch: Boolean(singleLine(entry.batchId)) };
+}
+
+function templateLabel(template) {
+  return truncateLabel(
+    template.name + " · " + formatMoney(template.amount) + " · " +
+      singleLine(template.description),
+    60
+  );
+}
+
+function buildTemplatesMessage(templates, manage) {
+  if (!(templates || []).length) {
+    return "<b>⭐ Templates</b>\n\nNo templates yet. Log an expense, then tap " +
+      "<b>Save template</b> on the logged message. After that, sending just " +
+      "the template name logs it again.";
+  }
+
+  return manage
+    ? "<b>⭐ Templates</b> — tap 🗑️ to delete one."
+    : "<b>⭐ Templates</b> — tap one to log it today, or send its name.";
+}
+
+function buildTemplatesKeyboard(templates, manage) {
+  const keyboard = (templates || []).map(template => manage
+    ? [{
+        text: "🗑️ " + templateLabel(template),
+        callback_data: buildTemplateCallbackData("templateDelete", template.id)
+      }]
+    : [{
+        text: "⭐ " + templateLabel(template),
+        callback_data: buildTemplateCallbackData("templateUse", template.id)
+      }]);
+
+  if ((templates || []).length) {
+    keyboard.push([manage
+      ? {
+          text: "↩️ Back to templates",
+          callback_data: buildTemplateCallbackData("templates")
+        }
+      : {
+          text: "🛠️ Manage",
+          callback_data: buildTemplateCallbackData("templatesManage")
+        }]);
+  }
+
+  return keyboard;
 }
 
 // ==============================================================================
@@ -3448,9 +4049,13 @@ function buildHelpMessage() {
     "/today — today's spending by bucket\n" +
     "/summary — remaining budget and daily quota\n" +
     "/recent or /edit — list recent expenses and tap one to edit it\n" +
+    "/templates — tap a saved template to log it (manage view deletes)\n" +
+    "/t <name> — log a template by name; sending just the name works too\n" +
+    "/again or /repeat — log the most recent expense again today\n" +
     "/undo — delete the last logged expense\n" +
     "/help — this message\n\n" +
-    "You can also tap Edit on any logged-expense message to fix its amount, description, bucket, category, date, payment method or merchant."
+    "You can also tap Edit on any logged-expense message to fix its amount, description, bucket, category, date, payment method or merchant, " +
+    "Save template to reuse it, or Repeat to log it again today."
   );
 }
 
@@ -3559,6 +4164,21 @@ function buildKeyboard(ref, includeMcc, fingerprint, backPage) {
           : buildCallbackData("delete", ref, fingerprint) }
     ]
   ];
+
+  keyboard.push([
+    {
+      text: "⭐ Save template",
+      callback_data: buildEditCallbackData(
+        "saveTemplate", ref, fingerprint, "", origin, page
+      )
+    },
+    {
+      text: "🔁 Repeat",
+      callback_data: buildEditCallbackData(
+        "repeat", ref, fingerprint, "", origin, page
+      )
+    }
+  ]);
 
   if (includeMcc) {
     keyboard.unshift([

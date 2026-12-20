@@ -7,8 +7,8 @@ merchant, payment method, budget bucket and category with OpenAI, appends a row 
 Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, edit any field, confirm, undo, or look up the
 merchant's MCC. A daily 8am summary reports Needs/Wants/Investments
-remaining. Commands: `/budget`, `/today`, `/summary`, `/recent`, `/edit`, `/undo`,
-`/help`.
+remaining. Commands: `/budget`, `/today`, `/summary`, `/recent`, `/edit`,
+`/templates`, `/t <name>`, `/again`, `/undo`, `/help`.
 
 The whole bot is one Google Apps Script file: [`kiapmoolah.gs`](kiapmoolah.gs).
 There is no server to run; Telegram delivers messages to the Apps Script web
@@ -71,7 +71,23 @@ Audit findings and planned improvements are tracked in
    Sunday. A bucket's monthly budget is derived as dashboard remaining
    plus this month's tracker spend, since the dashboard stores only
    remaining.
-9. Budget alerts: when a log, bulk confirm or edit pushes a bucket
+9. Quick templates and repeat-last: tap **Save template** on a logged
+   expense (or an entry opened from `/recent`) and reply with a name.
+   Templates live in their own sheet tab (`Templates` by default,
+   `TEMPLATES_TAB` Script Property to rename), auto-created with headers
+   on first save, so no manual sheet change is needed and tracker/
+   dashboard tabs are never touched. A sheet tab was chosen over Script
+   Properties JSON so templates stay visible and editable in Sheets.
+   Cap is 20; names are unique case-insensitively and re-saving a name
+   updates that template. Log one by tapping it in `/templates`, sending
+   `/t <name>`, or sending just the exact name; anything with extra words
+   or an amount is a normal expense parse, never hijacked. The manage
+   view in `/templates` deletes templates. **Repeat** on a logged
+   message, or `/again` (alias `/repeat`), logs the most recent entry
+   again today; if that row came from a bulk batch, only that single
+   entry repeats. Template and repeat logs get a fresh transaction ID,
+   blank MCC/batch, the usual confirmation buttons, and budget alerts.
+10. Budget alerts: when a log, bulk confirm or edit pushes a bucket
    across 80%, 90% or 100% of its monthly budget, an alert line is
    appended to the confirmation showing percent used and remaining or
    over amount. Each threshold fires once per bucket per month (state
@@ -109,6 +125,10 @@ Tracker tab, one expense per row, header in row 1:
 Columns G-K are append-only schema v2; A-F are unchanged so dashboard
 formulas keep working. Historical rows keep blank category/merchant/MCC/
 batch; `setupSchemaV2()` (below) backfills only their transaction IDs.
+
+Templates tab (auto-created on first template save): name, amount,
+description, bucket, category, payment method, merchant, template ID.
+Editing it by hand is fine; keep names unique.
 
 Dashboard tab is read positionally: column B holds the bucket name, column E
 the remaining amount for that bucket, and column F a numeric quota value
