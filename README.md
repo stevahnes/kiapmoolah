@@ -4,8 +4,10 @@ AI Telegram budget bot for Singapore spending. Send it an expense as text
 ("Kopi $1.50 DBS Visa") or a PayNow/bank screenshot; it parses the amount,
 merchant, payment method, budget bucket and category with OpenAI, appends a row to a
 Google Sheet, and replies with the remaining budget and daily quota for that
-bucket, plus buttons to reclassify, confirm, undo, or look up the merchant's
-MCC. A daily 8am summary reports Needs/Wants/Investments remaining. Commands: `/today`, `/summary`, `/undo`, `/help`.
+bucket, plus buttons to reclassify, edit any field, confirm, undo, or look up the
+merchant's MCC. A daily 8am summary reports Needs/Wants/Investments
+remaining. Commands: `/today`, `/summary`, `/recent`, `/edit`, `/undo`,
+`/help`.
 
 The whole bot is one Google Apps Script file: [`kiapmoolah.gs`](kiapmoolah.gs).
 There is no server to run; Telegram delivers messages to the Apps Script web
@@ -27,11 +29,21 @@ Audit findings and planned improvements are tracked in
    replacement.
 4. The expense is appended to the tracker tab under a script lock with a
    UUID transaction ID, and the reply message carries inline buttons
-   (reclassify / confirm / undo / MCC) that find the row by transaction ID
+   (reclassify / edit / confirm / undo / MCC) that find the row by transaction ID
    via callback queries. Older row-number buttons already in chats still
    work, guarded by a row fingerprint. An MCC lookup persists the MCC to
    the row.
-5. Budget stats come from a dashboard tab; the daily summary is a
+5. Editing: tap **Edit** on a logged-expense message, or send `/recent`
+   (alias `/edit`) and tap an entry from the paginated list. Amount has
+   -1/+1/custom, bucket and category are button choices, and description,
+   date, payment method and merchant use a ForceReply prompt. Prompts
+   expire after 5 minutes; only a reply to the prompt counts as the new
+   value, anything else (a command, a photo, a fresh expense) cancels the
+   prompt and is handled normally. `/cancel` cancels explicitly. Every
+   edit re-checks the transaction ID, row fingerprint and previous value
+   under lock before writing, then updates the original message in place
+   with a before -> after note and refreshed budget.
+6. Budget stats come from a dashboard tab; the daily summary is a
    time-driven trigger (`sendDailySummary`).
 
 Buckets are exactly three: `Variable Monthly Needs`,
