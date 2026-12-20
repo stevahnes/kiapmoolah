@@ -8,7 +8,7 @@ Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, edit any field, confirm, undo, or look up the
 merchant's MCC. A daily 8am summary reports Needs/Wants/Investments
 remaining. Commands: `/budget`, `/today`, `/summary`, `/recent`, `/edit`,
-`/templates`, `/t <name>`, `/again`, `/undo`, `/help`.
+`/templates`, `/t <name>`, `/recurring`, `/again`, `/undo`, `/help`.
 
 The whole bot is one Google Apps Script file: [`kiapmoolah.gs`](kiapmoolah.gs).
 There is no server to run; Telegram delivers messages to the Apps Script web
@@ -87,7 +87,33 @@ Audit findings and planned improvements are tracked in
    again today; if that row came from a bulk batch, only that single
    entry repeats. Template and repeat logs get a fresh transaction ID,
    blank MCC/batch, the usual confirmation buttons, and budget alerts.
-10. Budget alerts: when a log, bulk confirm or edit pushes a bucket
+10. Recurring prompts: tap **Make recurring** on a logged expense (or an
+   entry opened from `/recent`), reply with a name, then pick Monthly or
+   Weekly and the day. `/recurring add <template name>` starts from a
+   saved template instead. Items live in their own sheet tab
+   (`Recurring` by default, `RECURRING_TAB` Script Property to rename),
+   auto-created with headers on first save, mirroring templates; a
+   separate tab keeps template rows simple and pause/next-due state
+   independent. Cap is 20; names are unique case-insensitively and
+   re-saving a name updates that item. The first due date is the first
+   occurrence strictly after today, so making today's expense recurring
+   does not immediately re-prompt for it. Monthly day 31 clamps to
+   month-end (28 Feb, 29 in a leap year) and returns to 31 the next
+   month. Prompting piggybacks the existing daily 8am
+   `sendDailySummary` trigger (no extra trigger; `setupDailyTrigger()`
+   already removes existing ones before creating its single trigger):
+   on or after the due date each item prompts **Log it / Skip /
+   Snooze 1 day**. Log writes the entry dated the due date (the snoozed
+   date when snoozed) with the usual confirmation buttons and budget
+   alerts, and advances the schedule; Skip advances without logging;
+   Snooze moves the due date to tomorrow, at most 3 times per cycle.
+   An ignored prompt re-prompts the next day, but a same-day rerun
+   never double-prompts. Buttons carry the item ID plus the due date
+   they were issued for, so stale or double taps fail safe and write
+   nothing. `/recurring` lists items with next due dates; the manage
+   view pauses/resumes and deletes. `sendRecurringPrompts()` can be run
+   manually from the Apps Script editor to smoke-test the prompt path.
+11. Budget alerts: when a log, bulk confirm or edit pushes a bucket
    across 80%, 90% or 100% of its monthly budget, an alert line is
    appended to the confirmation showing percent used and remaining or
    over amount. Each threshold fires once per bucket per month (state
@@ -129,6 +155,13 @@ batch; `setupSchemaV2()` (below) backfills only their transaction IDs.
 Templates tab (auto-created on first template save): name, amount,
 description, bucket, category, payment method, merchant, template ID.
 Editing it by hand is fine; keep names unique.
+
+Recurring tab (auto-created on first recurring save): name, amount,
+description, bucket, category, payment method, merchant, cadence
+(`monthly`/`weekly`), day (day of month 1-31, or weekday 0=Sunday to
+6=Saturday), next due, last prompted, last logged, active
+(`TRUE`/`FALSE`), snoozes, recurring ID. Editing it by hand is fine;
+keep names unique and dates as `yyyy-MM-dd`.
 
 Dashboard tab is read positionally: column B holds the bucket name, column E
 the remaining amount for that bucket, and column F a numeric quota value

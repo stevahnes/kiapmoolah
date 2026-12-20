@@ -58,6 +58,23 @@ const {
   templateFromRow,
   templateFromSnapshot,
   validateTemplateName,
+  buildRecurringCallbackData,
+  buildRecurringDayKeyboard,
+  buildRecurringKeyboard,
+  buildRecurringMessage,
+  buildRecurringPromptKeyboard,
+  buildRecurringPromptMessage,
+  buildRecurringRow,
+  isRecurringDue,
+  monthlyDueDate,
+  nextDueAfter,
+  normalizeDateCell,
+  planRecurringSave,
+  planRecurringTransition,
+  recurringFromRow,
+  recurringFromSnapshot,
+  recurringLogDate,
+  selectDueRecurring,
   buildBudgetMessage,
   decideBudgetAlerts,
   formatBudgetAlerts,
@@ -266,15 +283,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "", recurringId: "", cadence: "", day: -1, dueDate: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "", recurringId: "", cadence: "", day: -1, dueDate: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "", recurringId: "", cadence: "", day: -1, dueDate: "" }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -448,7 +465,9 @@ test("transaction ID callbacks round-trip within the 64-byte limit", () => {
         fingerprint: "abcd1234",
         subcategory: expectedBucket,
         category: "", field: "", value: "", origin: "", page: 0,
-        previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "",
+        previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "", recurringId: "", cadence: "",
+      day: -1, dueDate: "",
+      recurringId: "", cadence: "", day: -1, dueDate: "",
       }
     );
   }
@@ -555,7 +574,8 @@ test("edit callbacks round-trip within the 64-byte limit", () => {
     {
       action: "recent", rowNum: 0, transactionId: "", fingerprint: "",
       subcategory: "", category: "", field: "", value: "", origin: "", page: 2,
-      previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "",
+      previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "", recurringId: "", cadence: "",
+      day: -1, dueDate: "",
     }
   );
 });
@@ -1249,7 +1269,190 @@ test("template callbacks and keyboards stay within 64 bytes", () => {
   const repeat = flat.filter(b => b.text.includes("Repeat"))[0];
   assert.equal(parseCallbackData(save.callback_data).action, "saveTemplate");
   assert.equal(parseCallbackData(repeat.callback_data).action, "repeat");
+  const recurring = flat.filter(b => b.text.includes("Make recurring"))[0];
+  assert.equal(parseCallbackData(recurring.callback_data).action, "makeRecurring");
   for (const button of flat) {
     assert.ok(Buffer.byteLength(button.callback_data) <= 64);
   }
+});
+
+
+const RECURRING_FIXTURE = {
+  id: "abcd1234",
+  name: "Netflix",
+  amount: 15.98,
+  description: "Netflix subscription",
+  subcategory: "Variable Monthly Wants",
+  category: "Entertainment",
+  paymentMethod: "DBS Visa",
+  merchant: "Netflix",
+  cadence: "monthly",
+  day: 31,
+  nextDue: "2027-01-31",
+  lastPrompted: "",
+  lastLogged: "",
+  active: true,
+  snoozes: 0,
+  rowNum: 2
+};
+
+test("monthly next due clamps to month-end and returns to stored day", () => {
+  assert.equal(monthlyDueDate(2027, 2, 31), "2027-02-28");
+  assert.equal(monthlyDueDate(2028, 2, 31), "2028-02-29");
+  assert.equal(monthlyDueDate(2027, 4, 31), "2027-04-30");
+  // Strictly after: handling Jan 31 advances to clamped Feb 28...
+  assert.equal(nextDueAfter("2027-01-31", "monthly", 31), "2027-02-28");
+  // ...and handling Feb 28 returns to Mar 31, not Mar 28.
+  assert.equal(nextDueAfter("2027-02-28", "monthly", 31), "2027-03-31");
+  assert.equal(nextDueAfter("2028-02-29", "monthly", 31), "2028-03-31");
+  assert.equal(nextDueAfter("2026-12-21", "monthly", 15), "2027-01-15");
+  assert.equal(nextDueAfter("2026-12-14", "monthly", 15), "2026-12-15");
+  // Creation on the due day itself schedules next month.
+  assert.equal(nextDueAfter("2026-12-15", "monthly", 15), "2027-01-15");
+  assert.equal(nextDueAfter("2026-12-21", "monthly", 22), "2026-12-22");
+});
+
+test("weekly next due finds the next weekday strictly after", () => {
+  // 2026-12-21 is a Monday.
+  assert.equal(nextDueAfter("2026-12-21", "weekly", 1), "2026-12-28");
+  assert.equal(nextDueAfter("2026-12-21", "weekly", 2), "2026-12-22");
+  assert.equal(nextDueAfter("2026-12-21", "weekly", 0), "2026-12-27");
+  assert.equal(nextDueAfter("2026-12-31", "weekly", 5), "2027-01-01");
+  assert.equal(nextDueAfter("2026-12-21", "daily", 1), "");
+  assert.equal(nextDueAfter("junk", "weekly", 1), "");
+});
+
+test("recurring row mapping round-trips, normalises date cells", () => {
+  const parsed = recurringFromRow(buildRecurringRow(RECURRING_FIXTURE), 2);
+  for (const key of Object.keys(RECURRING_FIXTURE)) {
+    assert.equal(parsed[key], RECURRING_FIXTURE[key], key);
+  }
+  const paused = recurringFromRow(
+    buildRecurringRow(Object.assign({}, RECURRING_FIXTURE, { active: false })), 2
+  );
+  assert.equal(paused.active, false);
+  assert.equal(normalizeDateCell(new Date(2027, 0, 5)), "2027-01-05");
+  assert.equal(normalizeDateCell("2027-01-05"), "2027-01-05");
+  assert.equal(normalizeDateCell("05/01/2027"), "");
+  assert.equal(normalizeDateCell(""), "");
+
+  const created = recurringFromSnapshot(
+    RECURRING_FIXTURE, "Netflix", "ffff0000", "monthly", 31, "2026-12-21"
+  );
+  assert.equal(created.nextDue, "2026-12-31");
+  assert.equal(created.active, true);
+});
+
+test("planRecurringSave updates same name, caps and validates schedule", () => {
+  const existing = [RECURRING_FIXTURE];
+  const update = planRecurringSave(existing,
+    Object.assign({}, RECURRING_FIXTURE, { id: "ffff0000", name: "NETFLIX" }));
+  assert.equal(update.action, "update");
+  assert.equal(update.item.id, "abcd1234");
+
+  const full = Array.from({ length: 20 }, (_, i) =>
+    Object.assign({}, RECURRING_FIXTURE, { name: "r" + i, rowNum: i + 2 }));
+  assert.equal(planRecurringSave(full,
+    Object.assign({}, RECURRING_FIXTURE, { name: "one-more" })).ok, false);
+  assert.equal(planRecurringSave(existing,
+    Object.assign({}, RECURRING_FIXTURE, { name: "x", day: 32 })).ok, false);
+  assert.equal(planRecurringSave(existing,
+    Object.assign({}, RECURRING_FIXTURE,
+      { name: "x", cadence: "weekly", day: 7 })).ok, false);
+});
+
+test("due detection prompts once a day until handled", () => {
+  const item = Object.assign({}, RECURRING_FIXTURE, { nextDue: "2026-12-21" });
+  assert.equal(isRecurringDue(item, "2026-12-20"), false);
+  assert.equal(isRecurringDue(item, "2026-12-21"), true);
+  // Ignored: re-prompts tomorrow.
+  assert.equal(isRecurringDue(item, "2026-12-22"), true);
+  // Already prompted today: same-day rerun does not double-prompt.
+  const prompted = Object.assign({}, item, { lastPrompted: "2026-12-21" });
+  assert.equal(isRecurringDue(prompted, "2026-12-21"), false);
+  assert.equal(isRecurringDue(prompted, "2026-12-22"), true);
+  assert.equal(isRecurringDue(
+    Object.assign({}, item, { active: false }), "2026-12-21"), false);
+  assert.equal(selectDueRecurring([item, prompted], "2026-12-21").length, 1);
+});
+
+test("prompt transitions advance, snooze with cap, reject stale taps", () => {
+  const item = Object.assign({}, RECURRING_FIXTURE,
+    { nextDue: "2027-01-31", snoozes: 2 });
+
+  const logged = planRecurringTransition(item, "log", "2027-01-31", "2027-01-31");
+  assert.equal(logged.ok, true);
+  assert.equal(logged.logDate, "2027-01-31");
+  assert.equal(logged.item.nextDue, "2027-02-28");
+  assert.equal(logged.item.lastLogged, "2027-01-31");
+  assert.equal(logged.item.snoozes, 0);
+
+  // Late tap after an ignored prompt still logs dated the due date.
+  const late = planRecurringTransition(item, "log", "2027-02-03", "2027-01-31");
+  assert.equal(late.logDate, "2027-01-31");
+  assert.equal(late.item.nextDue, "2027-02-28");
+
+  const skipped = planRecurringTransition(item, "skip", "2027-01-31", "2027-01-31");
+  assert.equal(skipped.item.nextDue, "2027-02-28");
+  assert.equal(skipped.item.lastLogged, "");
+
+  const snoozed = planRecurringTransition(item, "snooze", "2027-01-31", "2027-01-31");
+  assert.equal(snoozed.item.nextDue, "2027-02-01");
+  assert.equal(snoozed.item.snoozes, 3);
+  assert.equal(snoozed.item.lastPrompted, "2027-01-31");
+  // Snoozed log is dated the snoozed date.
+  assert.equal(recurringLogDate(snoozed.item, "2027-02-01"), "2027-02-01");
+  // Cap reached: no more snoozes.
+  assert.equal(planRecurringTransition(
+    snoozed.item, "snooze", "2027-02-01", "2027-02-01").ok, false);
+
+  // Stale/already-handled/paused/missing taps write nothing.
+  assert.equal(planRecurringTransition(
+    logged.item, "log", "2027-01-31", "2027-01-31").ok, false);
+  assert.equal(planRecurringTransition(
+    Object.assign({}, item, { active: false }),
+    "log", "2027-01-31", "2027-01-31").ok, false);
+  assert.equal(planRecurringTransition(null, "log", "2027-01-31", "2027-01-31").ok, false);
+  assert.equal(planRecurringTransition(item, "bogus", "2027-01-31", "2027-01-31").ok, false);
+});
+
+test("recurring callbacks and keyboards stay within 64 bytes", () => {
+  assert.equal(buildRecurringCallbackData("recurringList"), "R:list");
+  assert.equal(buildRecurringCallbackData("recurringManage"), "R:manage");
+  const log = parseCallbackData(
+    buildRecurringCallbackData("recurringLog", "abcd1234", "2027-01-31"));
+  assert.equal(log.action, "recurringLog");
+  assert.equal(log.recurringId, "abcd1234");
+  assert.equal(log.dueDate, "2027-01-31");
+  assert.equal(parseCallbackData("R:abcd1234:l:20270230"), null);
+  assert.equal(parseCallbackData("R:abcd1234:x:20270131"), null);
+  assert.equal(parseCallbackData("R:nothex!!:p"), null);
+  assert.equal(parseCallbackData("R:day:32"), null);
+  assert.equal(parseCallbackData("R:draft:q"), null);
+  assert.equal(parseCallbackData("R:draft:m").cadence, "monthly");
+  assert.equal(parseCallbackData("R:day:31").day, 31);
+  assert.equal(parseCallbackData("R:abcd1234:p").action, "recurringPause");
+
+  const keyboards = [
+    buildRecurringKeyboard([RECURRING_FIXTURE], false),
+    buildRecurringKeyboard([RECURRING_FIXTURE], true),
+    buildRecurringPromptKeyboard(RECURRING_FIXTURE),
+    buildRecurringDayKeyboard("monthly"),
+    buildRecurringDayKeyboard("weekly")
+  ];
+  for (const keyboard of keyboards) {
+    for (const row of keyboard) {
+      for (const button of row) {
+        assert.ok(Buffer.byteLength(button.callback_data) <= 64);
+        assert.ok(parseCallbackData(button.callback_data), button.callback_data);
+      }
+    }
+  }
+
+  assert.match(buildRecurringMessage([], false), /No recurring items yet/);
+  assert.match(buildRecurringMessage([RECURRING_FIXTURE], false), /next due 2027-01-31/);
+  assert.match(
+    buildRecurringPromptMessage(RECURRING_FIXTURE, "2027-02-02"),
+    /due 2027-01-31/
+  );
 });
