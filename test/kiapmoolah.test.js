@@ -22,7 +22,20 @@ const context = vm.createContext({ console });
 vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
+  adjustAmount,
+  buildAmountKeyboard,
+  buildBucketKeyboard,
   buildCallbackData,
+  buildCategoryKeyboard,
+  buildEditCallbackData,
+  buildEditKeyboard,
+  buildRecentKeyboard,
+  buildRecentMessage,
+  decidePendingEdit,
+  formatChangeNote,
+  paginateRecent,
+  parseEditValue,
+  recentEntryLabel,
   buildExpenseParserPayload_,
   buildKeyboard,
   buildTrackerRow,
@@ -176,7 +189,8 @@ test("buildKeyboard embeds the row number and optional MCC button", () => {
     withMcc[1][0].callback_data,
     "reclass_7_Variable Monthly Needs"
   );
-  assert.equal(withMcc[2][1].callback_data, "delete_7");
+  assert.equal(withMcc[2][1].callback_data, "e:7::o0");
+  assert.equal(withMcc[2][2].callback_data, "delete_7");
 
   const withoutMcc = buildKeyboard(7, false);
   assert.equal(withoutMcc[0][0].callback_data, "reclass_7_Variable Monthly Needs");
@@ -214,15 +228,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "" }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0 }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0 }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0 }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -231,7 +245,8 @@ test("parseCallbackData handles fingerprinted and legacy buttons", () => {
 test("buildKeyboard embeds the fingerprint when given", () => {
   const kb = buildKeyboard(7, true, "abcd1234");
   assert.equal(kb[0][0].callback_data, "mcc_7_abcd1234");
-  assert.equal(kb[2][1].callback_data, "delete_7_abcd1234");
+  assert.equal(kb[2][1].callback_data, "e:7:abcd1234:o0");
+  assert.equal(kb[2][2].callback_data, "delete_7_abcd1234");
   assert.ok(kb.flat().every((b) => b.callback_data.length <= 64));
 });
 
@@ -387,20 +402,22 @@ test("transaction ID callbacks round-trip within the 64-byte limit", () => {
         transactionId: TXN_ID,
         fingerprint: "abcd1234",
         subcategory: expectedBucket,
+        category: "", field: "", value: "", origin: "", page: 0,
       }
     );
   }
 
   assert.equal(parseCallbackData(`r:${TXN_ID}:abcd1234`), null);
   assert.equal(parseCallbackData(`c:${TXN_ID}:abcd1234:n`), null);
-  assert.equal(parseCallbackData(`x:${TXN_ID}:abcd1234`), null);
+  assert.equal(parseCallbackData(`y:${TXN_ID}:abcd1234`), null);
 });
 
 test("buildKeyboard uses transaction ID callbacks for new messages", () => {
   const kb = buildKeyboard(TXN_ID, true, "abcd1234");
   assert.equal(kb[0][0].callback_data, `m:${TXN_ID}:abcd1234`);
   assert.equal(kb[1][0].callback_data, `r:${TXN_ID}:abcd1234:n`);
-  assert.equal(kb[2][1].callback_data, `d:${TXN_ID}:abcd1234`);
+  assert.equal(kb[2][1].callback_data, `e:${TXN_ID}:abcd1234:o0`);
+  assert.equal(kb[2][2].callback_data, `d:${TXN_ID}:abcd1234`);
   assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
 });
 
@@ -441,4 +458,180 @@ test("chooseMccToPersist only persists a real 4-digit MCC", () => {
   assert.equal(chooseMccToPersist(null), "");
   assert.equal(chooseMccToPersist([{ mcc: "" }]), "");
   assert.equal(chooseMccToPersist([{ mcc: "No match found" }]), "");
+});
+
+
+test("edit callbacks round-trip within the 64-byte limit", () => {
+  const cases = [
+    ["edit", "", "o", 0, { action: "edit", origin: "o", page: 0 }],
+    ["edit", "", "l", 2, { action: "edit", origin: "l", page: 2 }],
+    ["field", "a", "o", 0, { action: "field", field: "amount" }],
+    ["field", "s", "l", 1, { action: "field", field: "description" }],
+    ["field", "t", "o", 0, { action: "field", field: "date" }],
+    ["field", "p", "o", 0, { action: "field", field: "paymentMethod" }],
+    ["field", "h", "o", 0, { action: "field", field: "merchant" }],
+    ["setBucket", "w", "l", 3, { action: "setBucket", subcategory: "Variable Monthly Wants" }],
+    ["setCategory", "4", "o", 0, { action: "setCategory", category: "Entertainment" }],
+    ["setCategory", "c", "o", 0, { action: "setCategory", category: "Other" }],
+    ["amountAdjust", "m", "o", 0, { action: "amountAdjust", value: "m" }],
+    ["amountAdjust", "u", "l", 0, { action: "amountAdjust", value: "u" }],
+    ["back", "m", "l", 2, { action: "back", value: "m", origin: "l", page: 2 }],
+    ["back", "", "o", 0, { action: "back", value: "", origin: "o" }],
+    ["cancelEdit", "", "", 0, { action: "cancelEdit" }],
+  ];
+
+  for (const [action, arg, origin, page, expected] of cases) {
+    const data = buildEditCallbackData(action, TXN_ID, "abcd1234", arg, origin, page);
+    assert.ok(Buffer.byteLength(data, "utf8") <= 64, data);
+    const parsed = parseCallbackData(data);
+    assert.equal(parsed.transactionId, TXN_ID, data);
+    assert.equal(parsed.fingerprint, "abcd1234", data);
+    for (const [key, value] of Object.entries(expected)) {
+      assert.equal(parsed[key], value, `${data} ${key}`);
+    }
+  }
+
+  // Row-number refs for entries without a transaction ID.
+  const legacyRef = parseCallbackData(
+    buildEditCallbackData("edit", 7, "abcd1234", "", "l", 1)
+  );
+  assert.equal(legacyRef.rowNum, 7);
+  assert.equal(legacyRef.transactionId, "");
+
+  // Malformed shapes never act.
+  assert.equal(parseCallbackData(`e:${TXN_ID}:abcd1234`), null);
+  assert.equal(parseCallbackData(`f:${TXN_ID}:abcd1234:z:o0`), null);
+  assert.equal(parseCallbackData(`G:${TXN_ID}:abcd1234:d:o0`), null);
+  assert.equal(parseCallbackData(`A:${TXN_ID}:abcd1234:x:o0`), null);
+  assert.equal(parseCallbackData(`B:${TXN_ID}:abcd1234:q:o0`), null);
+  assert.deepEqual(
+    { ...parseCallbackData("L:2") },
+    {
+      action: "recent", rowNum: 0, transactionId: "", fingerprint: "",
+      subcategory: "", category: "", field: "", value: "", origin: "", page: 2,
+    }
+  );
+});
+
+test("parseEditValue validates amount like logging", () => {
+  assert.deepEqual({ ...parseEditValue("amount", "12.50", "2026-12-20") }, { ok: true, value: 12.5 });
+  assert.deepEqual({ ...parseEditValue("amount", "$0", "2026-12-20") }, { ok: true, value: 0 });
+  assert.deepEqual({ ...parseEditValue("amount", "1,234.5", "2026-12-20") }, { ok: true, value: 1234.5 });
+  assert.equal(parseEditValue("amount", "-5", "2026-12-20").ok, false);
+  assert.equal(parseEditValue("amount", "kopi 1.50", "2026-12-20").ok, false);
+  assert.equal(parseEditValue("amount", "12.345", "2026-12-20").ok, false);
+  assert.equal(parseEditValue("amount", "", "2026-12-20").ok, false);
+});
+
+test("parseEditValue validates dates including today and yesterday", () => {
+  assert.deepEqual({ ...parseEditValue("date", "today", "2026-12-20") }, { ok: true, value: "2026-12-20" });
+  assert.deepEqual({ ...parseEditValue("date", "Yesterday", "2026-12-20") }, { ok: true, value: "2026-12-19" });
+  assert.deepEqual({ ...parseEditValue("date", "2026-12-01", "2026-12-20") }, { ok: true, value: "2026-12-01" });
+  assert.equal(parseEditValue("date", "2026-12-21", "2026-12-20").ok, false);
+  assert.equal(parseEditValue("date", "2026-02-30", "2026-12-20").ok, false);
+  assert.equal(parseEditValue("date", "tomorrow", "2026-12-20").ok, false);
+});
+
+test("parseEditValue handles text fields, clearing and bucket/category", () => {
+  assert.deepEqual(
+    { ...parseEditValue("description", "  Chicken\nrice ", "2026-12-20") },
+    { ok: true, value: "Chicken rice" }
+  );
+  assert.equal(parseEditValue("description", "", "2026-12-20").ok, false);
+  assert.deepEqual({ ...parseEditValue("merchant", "-", "2026-12-20") }, { ok: true, value: "" });
+  assert.deepEqual({ ...parseEditValue("paymentMethod", "none", "2026-12-20") }, { ok: true, value: "" });
+  assert.deepEqual(
+    { ...parseEditValue("bucket", "wants", "2026-12-20") },
+    { ok: true, value: "Variable Monthly Wants" }
+  );
+  assert.deepEqual(
+    { ...parseEditValue("category", "food & drink", "2026-12-20") },
+    { ok: true, value: "Food & Drink" }
+  );
+  assert.equal(parseEditValue("category", "Food", "2026-12-20").ok, false);
+});
+
+test("adjustAmount never goes below zero", () => {
+  assert.equal(adjustAmount(1.5, 1), 2.5);
+  assert.equal(adjustAmount(1.5, -1), 0.5);
+  assert.equal(adjustAmount(0.5, -1), null);
+  assert.equal(adjustAmount(1, -1), 0);
+  assert.equal(adjustAmount(0, -1), null);
+});
+
+test("decidePendingEdit only treats prompt replies as edits", () => {
+  const pending = { field: "amount", promptMessageId: 42, expiresAt: 10000 };
+  const at = (incoming, now) => decidePendingEdit(pending, incoming, now || 5000);
+
+  assert.equal(decidePendingEdit(null, { text: "Kopi 1.50" }, 5000), "none");
+  assert.equal(at({ text: "12.50", replyToMessageId: 42 }), "edit");
+  assert.equal(at({ text: "Kopi 1.50" }), "process-clear");
+  assert.equal(at({ text: "/today", command: "today" }), "process-clear");
+  assert.equal(at({ text: "/cancel", command: "cancel" }), "cancel");
+  assert.equal(at({ text: "cancel", replyToMessageId: 42 }), "cancel");
+  assert.equal(at({ text: "12.50", replyToMessageId: 42 }, 20000), "expired-reply");
+  assert.equal(at({ text: "Kopi 1.50" }, 20000), "process-clear");
+});
+
+test("formatChangeNote shows before and after", () => {
+  assert.equal(
+    formatChangeNote("amount", 15, 1.5),
+    "✏️ <b>Amount:</b> $15.00 -> $1.50"
+  );
+  assert.equal(
+    formatChangeNote("merchant", "", "Toast Box"),
+    "✏️ <b>Merchant:</b> (blank) -> Toast Box"
+  );
+});
+
+test("edit keyboards mark current values and stay within limits", () => {
+  const menu = buildEditKeyboard(TXN_ID, "abcd1234", "o", 0);
+  assert.equal(menu.flat().length, 8);
+  assert.ok(menu.every((row) => row.length <= 2));
+
+  const buckets = buildBucketKeyboard(TXN_ID, "abcd1234", "Variable Monthly Wants", "o", 0);
+  assert.match(buckets[0][1].text, /^✓ Wants$/);
+
+  const categories = buildCategoryKeyboard(TXN_ID, "abcd1234", "Food & Drink", "l", 1);
+  assert.equal(categories.flat().length, 14);
+  assert.match(categories[0][0].text, /^✓ Food$/);
+
+  const amount = buildAmountKeyboard(TXN_ID, "abcd1234", "o", 0);
+  assert.equal(amount[0][0].callback_data, `A:${TXN_ID}:abcd1234:m:o0`);
+
+  for (const kb of [menu, buckets, categories, amount]) {
+    assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
+  }
+});
+
+test("paginateRecent clamps pages and labels entries", () => {
+  const entries = Array.from({ length: 14 }, (_, i) => ({
+    rowNum: 20 - i,
+    transactionId: i === 0 ? "" : TXN_ID,
+    fingerprint: "abcd1234",
+    date: "2026-12-20",
+    description: "Kopi O Kosong with a very long description here",
+    amount: 1.5,
+    subcategory: "Variable Monthly Needs",
+    category: "Food & Drink",
+  }));
+
+  const first = paginateRecent(entries, 0, 6);
+  assert.equal(first.entries.length, 6);
+  assert.equal(first.totalPages, 3);
+  assert.equal(first.hasOlder, true);
+  assert.equal(first.hasNewer, false);
+
+  const clamped = paginateRecent(entries, 99, 6);
+  assert.equal(clamped.page, 2);
+  assert.equal(clamped.entries.length, 2);
+
+  assert.match(recentEntryLabel(entries[0]), /^20 Dec · Kopi/);
+  assert.ok(recentEntryLabel(entries[0]).length <= 60);
+
+  const kb = buildRecentKeyboard(first);
+  assert.equal(kb[0][0].callback_data, "e:20:abcd1234:l0");
+  assert.equal(kb[kb.length - 1][0].callback_data, "L:1");
+  assert.match(buildRecentMessage(first), /page 1 of 3/);
+  assert.match(buildRecentMessage(paginateRecent([], 0, 6)), /Nothing logged yet/);
 });

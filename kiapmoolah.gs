@@ -67,6 +67,8 @@ const VALID_CATEGORIES = [
   "Health", "Home", "Bills & Utilities", "Travel", "Education",
   "Gifts & Social", "Investments", "Other"
 ];
+const EDIT_PENDING_TTL_SECONDS = 300; // ForceReply edit prompts expire after 5 minutes
+const RECENT_PAGE_SIZE = 6;
 const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
 const UPDATE_PROCESSING_STALE_MS = 120000;
 const TIME_ZONE = "Asia/Singapore";
@@ -193,6 +195,48 @@ function handleTelegramUpdate_(data) {
     const commandMatch = textPrompt.trim().toLowerCase().match(/^\/(\w+)(?:@\w+)?(?:\s|$)/);
     const command = commandMatch ? commandMatch[1] : "";
 
+    // Pending ForceReply edit prompts: only a reply to the prompt message
+    // counts as the new value. Anything else (a command, a photo, a fresh
+    // expense) clears the prompt and is handled normally, so a genuine
+    // expense is never swallowed by a stale edit. See decidePendingEdit.
+    const pendingEdit = loadPendingEdit_(chatId);
+    const pendingDecision = decidePendingEdit(pendingEdit, {
+      command: command,
+      text: textPrompt,
+      replyToMessageId: message.reply_to_message
+        ? message.reply_to_message.message_id
+        : 0
+    }, Date.now());
+
+    if (pendingDecision === "cancel") {
+      clearPendingEdit_(chatId);
+      sendTelegramMessage(chatId, "✏️ Edit cancelled.");
+      return;
+    }
+
+    if (pendingDecision === "expired-reply") {
+      clearPendingEdit_(chatId);
+      sendTelegramMessage(
+        chatId,
+        "⚠️ That edit prompt expired, so I didn't change anything. Tap Edit again."
+      );
+      return;
+    }
+
+    if (pendingDecision === "edit") {
+      handlePendingEditReply_(chatId, message, pendingEdit);
+      return;
+    }
+
+    if (pendingDecision === "process-clear") {
+      clearPendingEdit_(chatId);
+    }
+
+    if (command === "cancel") {
+      sendTelegramMessage(chatId, "Nothing to cancel.");
+      return;
+    }
+
     if (command === "help") {
       sendTelegramMessage(chatId, buildHelpMessage());
       return;
@@ -213,10 +257,15 @@ function handleTelegramUpdate_(data) {
       return;
     }
 
+    if (command === "recent" || command === "edit") {
+      sendRecentList_(chatId, 0, 0);
+      return;
+    }
+
     if (command && command !== "start") {
       sendTelegramMessage(
         chatId,
-        "⚠️ That command isn't supported yet. Try /help, /today, /summary or /undo."
+        "⚠️ That command isn't supported yet. Try /help, /today, /summary, /recent or /undo."
       );
       return;
     }
@@ -228,7 +277,8 @@ function handleTelegramUpdate_(data) {
         `👇 <b>How to log an expense:</b>\n` +
         `1️⃣ <b>Text me:</b> "Kopi $1.50 DBS Visa"\n` +
         `2️⃣ <b>Snap a pic:</b> Send any PayNow or bank screenshot.\n\n` +
-        `I'll do the math and let you know your daily quota. Try sending your first expense now!`;
+        `I'll do the math and let you know your daily quota. Try sending your first expense now!\n\n` +
+        `Wrong amount or category? Tap <b>Edit</b> on the logged message, or send /recent to fix an older entry.`;
 
       sendTelegramMessage(chatId, welcomeMsg);
       return;
@@ -362,7 +412,8 @@ function handleTelegramUpdate_(data) {
       parsed.merchant,
       "",
       parsed.payment_method,
-      parsed.category
+      parsed.category,
+      validation.dateStr
     );
 
     sendTelegramWithButtons(chatId, replyMsg, transactionId, rowFingerprint);
@@ -396,19 +447,38 @@ function handleCallbackQuery(callback) {
     return;
   }
 
+  if (parsedAction.action === "recent") {
+    answerCallbackQuery(callbackId);
+    sendRecentList_(chatId, parsedAction.page, messageId);
+    return;
+  }
+
+  if (parsedAction.action === "cancelEdit") {
+    clearPendingEdit_(chatId);
+    answerCallbackQuery(callbackId, "✏️ Edit cancelled.");
+    editTelegramMessage(chatId, messageId, "✏️ Edit cancelled.");
+    return;
+  }
+
   if (parsedAction.action === "reclass" && !isValidSubcategory(parsedAction.subcategory)) {
     Logger.log("Rejected reclassify to unknown subcategory: " + parsedAction.subcategory);
     answerCallbackQuery(callbackId, "⚠️ Unknown bucket.");
     return;
   }
 
-  answerCallbackQuery(callbackId);
+  // Custom amount is a prompt, not a write.
+  const isPromptField = parsedAction.action === "field" &&
+    ["description", "date", "paymentMethod", "merchant"].indexOf(parsedAction.field) !== -1;
+  const isCustomAmount = parsedAction.action === "amountAdjust" &&
+    parsedAction.value === "u";
 
   // H3: lock around sheet reads/writes so quick taps cannot interleave.
-  // The MCC network lookup happens after the lock is released.
+  // The MCC network lookup and ForceReply prompts happen after release.
   const lock = LockService.getScriptLock();
   let snapshot = null;
   let staleRow = false;
+  let changeNote = "";
+  let adjustRejected = false;
 
   try {
     lock.waitLock(10000);
@@ -439,13 +509,23 @@ function handleCallbackQuery(callback) {
         staleRow = true;
         snapshot = null;
       } else if (parsedAction.action === "reclass") {
-        trackerSheet.getRange(rowNum, COL.SUBCATEGORY).setValue(parsedAction.subcategory);
-        SpreadsheetApp.flush();
-        snapshot.subcategory = parsedAction.subcategory;
-        snapshot.fingerprint = fingerprintRow(
-          snapshot.date, snapshot.subcategory, snapshot.amount,
-          snapshot.description, snapshot.paymentMethod
-        );
+        writeSnapshotField_(trackerSheet, snapshot, "bucket", parsedAction.subcategory);
+      } else if (parsedAction.action === "setBucket") {
+        changeNote = formatChangeNote("bucket", snapshot.subcategory, parsedAction.subcategory);
+        writeSnapshotField_(trackerSheet, snapshot, "bucket", parsedAction.subcategory);
+      } else if (parsedAction.action === "setCategory") {
+        changeNote = formatChangeNote("category", snapshot.category, parsedAction.category);
+        writeSnapshotField_(trackerSheet, snapshot, "category", parsedAction.category);
+      } else if (parsedAction.action === "amountAdjust" && !isCustomAmount) {
+        const delta = parsedAction.value === "p" ? 1 : -1;
+        const nextAmount = adjustAmount(snapshot.amount, delta);
+
+        if (nextAmount === null) {
+          adjustRejected = true;
+        } else {
+          changeNote = formatChangeNote("amount", snapshot.amount, nextAmount);
+          writeSnapshotField_(trackerSheet, snapshot, "amount", nextAmount);
+        }
       } else if (parsedAction.action === "delete") {
         trackerSheet.deleteRow(rowNum);
         SpreadsheetApp.flush();
@@ -455,20 +535,34 @@ function handleCallbackQuery(callback) {
     if (lock.hasLock()) lock.releaseLock();
   }
 
+  if (adjustRejected) {
+    answerCallbackQuery(callbackId, "⚠️ Amount can't go below $0.00.");
+    return;
+  }
+
   if (staleRow || !snapshot) {
+    answerCallbackQuery(callbackId, "⚠️ That row has changed.");
     editTelegramMessage(
       chatId,
       messageId,
-      "<b>⚠️ That row has changed</b> since this message was sent, so I didn't touch it. Check the sheet directly."
+      "<b>⚠️ That row has changed</b> since this message was sent, so I didn't touch it. Check the sheet directly.",
+      parsedAction.origin === "l"
+        ? [[{ text: "↩️ Back to recent", callback_data: buildRecentCallbackData(parsedAction.page) }]]
+        : undefined
     );
-    removeInlineKeyboard(chatId, messageId);
+    if (parsedAction.origin !== "l") removeInlineKeyboard(chatId, messageId);
     return;
   }
+
+  answerCallbackQuery(callbackId);
 
   const msgText = callback.message.text || "";
   const merchant = snapshot.merchant || extractField(msgText, "Merchant");
   const category = snapshot.category || extractField(msgText, "Category");
   const buttonRef = snapshot.transactionId || snapshot.rowNum;
+  const origin = parsedAction.origin || "o";
+  const page = parsedAction.page || 0;
+  const backPage = origin === "l" ? page : undefined;
 
   if (parsedAction.action === "mcc") {
     const results = lookupMcc(merchant || snapshot.description);
@@ -477,29 +571,318 @@ function handleCallbackQuery(callback) {
 
     if (mccToPersist) persistMcc_(parsedAction, snapshot, mccToPersist);
 
-    const updatedMsg = buildLoggedMessage(
-      "<b>✅ Logged Expense!</b>", snapshot.description, snapshot.subcategory,
-      snapshot.amount, merchant, mccText, snapshot.paymentMethod, category
-    );
-    editTelegramMessage(
-      chatId, messageId, updatedMsg,
-      buildKeyboard(buttonRef, false, snapshot.fingerprint)
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✅ Logged Expense!</b>", snapshot,
+      buildKeyboard(buttonRef, false, snapshot.fingerprint, backPage), mccText
     );
   } else if (parsedAction.action === "reclass") {
-    const updatedMsg = buildLoggedMessage(
-      "<b>✏️ Reclassified &amp; Locked!</b>", snapshot.description, snapshot.subcategory,
-      snapshot.amount, merchant, extractField(msgText, "MCC"), snapshot.paymentMethod,
-      category
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✏️ Reclassified &amp; Locked!</b>", snapshot,
+      undefined, extractField(msgText, "MCC")
     );
-    editTelegramMessage(chatId, messageId, updatedMsg);
     removeInlineKeyboard(chatId, messageId);
   } else if (parsedAction.action === "delete") {
     editTelegramMessage(
       chatId,
       messageId,
-      `<b>🗑️ Deleted!</b> Removed <b>${formatMoney(snapshot.amount)}</b> (${escapeHtml(snapshot.description)}) from your tracker.`
+      `<b>🗑️ Deleted!</b> Removed <b>${formatMoney(snapshot.amount)}</b> (${escapeHtml(snapshot.description)}) from your tracker.`,
+      origin === "l"
+        ? [[{ text: "↩️ Back to recent", callback_data: buildRecentCallbackData(page) }]]
+        : undefined
     );
-    removeInlineKeyboard(chatId, messageId);
+    if (origin !== "l") removeInlineKeyboard(chatId, messageId);
+  } else if (parsedAction.action === "edit" ||
+             (parsedAction.action === "back" && parsedAction.value === "m")) {
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✏️ Edit expense</b> — pick a field", snapshot,
+      buildEditKeyboard(buttonRef, snapshot.fingerprint, origin, page)
+    );
+  } else if (parsedAction.action === "back") {
+    if (origin === "l") {
+      sendRecentList_(chatId, page, messageId);
+    } else {
+      renderExpenseMessage_(
+        chatId, messageId, "<b>✅ Logged Expense!</b>", snapshot,
+        buildKeyboard(buttonRef, true, snapshot.fingerprint)
+      );
+    }
+  } else if (parsedAction.action === "field" && parsedAction.field === "bucket") {
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✏️ Edit bucket</b>", snapshot,
+      buildBucketKeyboard(buttonRef, snapshot.fingerprint, snapshot.subcategory, origin, page)
+    );
+  } else if (parsedAction.action === "field" && parsedAction.field === "category") {
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✏️ Edit category</b>", snapshot,
+      buildCategoryKeyboard(buttonRef, snapshot.fingerprint, category, origin, page)
+    );
+  } else if (parsedAction.action === "field" && parsedAction.field === "amount") {
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✏️ Edit amount</b>", snapshot,
+      buildAmountKeyboard(buttonRef, snapshot.fingerprint, origin, page)
+    );
+  } else if (isPromptField || isCustomAmount) {
+    promptForEdit_(
+      chatId, messageId, snapshot,
+      isCustomAmount ? "amount" : parsedAction.field,
+      origin, page, ""
+    );
+  } else if (parsedAction.action === "setBucket" ||
+             parsedAction.action === "setCategory" ||
+             parsedAction.action === "amountAdjust") {
+    renderExpenseMessage_(
+      chatId, messageId, "<b>✅ Updated!</b>\n" + changeNote, snapshot,
+      buildKeyboard(buttonRef, true, snapshot.fingerprint, backPage)
+    );
+  }
+}
+
+// Column and snapshot key for each editable field.
+const EDIT_FIELD_COLUMNS = {
+  amount: COL.AMOUNT, description: COL.DESCRIPTION, bucket: COL.SUBCATEGORY,
+  category: COL.CATEGORY, date: COL.DATE,
+  paymentMethod: COL.PAYMENT_METHOD, merchant: COL.MERCHANT
+};
+const EDIT_FIELD_SNAPSHOT_KEYS = {
+  amount: "amount", description: "description", bucket: "subcategory",
+  category: "category", date: "date",
+  paymentMethod: "paymentMethod", merchant: "merchant"
+};
+
+function snapshotFieldValue(snapshot, field) {
+  return snapshot[EDIT_FIELD_SNAPSHOT_KEYS[field]];
+}
+
+// Writes one field under the caller's lock and refreshes the snapshot,
+// including the fingerprint when an identity field changed.
+function writeSnapshotField_(trackerSheet, snapshot, field, value) {
+  const cellValue = field === "amount" ? value : sanitizeSheetCell(value);
+  trackerSheet.getRange(snapshot.rowNum, EDIT_FIELD_COLUMNS[field]).setValue(cellValue);
+  SpreadsheetApp.flush();
+  snapshot[EDIT_FIELD_SNAPSHOT_KEYS[field]] = value;
+  snapshot.fingerprint = fingerprintRow(
+    snapshot.date, snapshot.subcategory, snapshot.amount,
+    snapshot.description, snapshot.paymentMethod
+  );
+}
+
+function renderExpenseMessage_(chatId, messageId, header, snapshot, keyboard, mccText) {
+  editTelegramMessage(
+    chatId, messageId,
+    buildLoggedMessage(
+      header, snapshot.description, snapshot.subcategory, snapshot.amount,
+      snapshot.merchant, mccText || snapshot.mcc, snapshot.paymentMethod,
+      snapshot.category, snapshot.date
+    ),
+    keyboard
+  );
+}
+
+// Applies one prompt edit under lock with fingerprint and old-value
+// guards, so a row changed since the prompt was sent is never written.
+function applyPromptEdit_(pending, value) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!trackerSheet) return { ok: false, reason: "missing" };
+
+    const rowNum = pending.transactionId
+      ? findRowByTransactionId_(trackerSheet, pending.transactionId)
+      : pending.rowNum;
+
+    if (!Number.isInteger(rowNum) || rowNum <= 1 || rowNum > trackerSheet.getLastRow()) {
+      return { ok: false, reason: "stale" };
+    }
+
+    const values = trackerSheet.getRange(rowNum, 1, 1, COL.BATCH_ID).getValues()[0];
+    const snapshot = snapshotFromValues_(values, rowNum);
+    const currentValue = snapshotFieldValue(snapshot, pending.field);
+    const oldMatches = pending.field === "amount"
+      ? Math.round(Number(currentValue) * 100) ===
+        Math.round(Number(pending.oldValue) * 100)
+      : singleLine(currentValue) === singleLine(pending.oldValue);
+
+    if ((pending.fingerprint && pending.fingerprint !== snapshot.fingerprint) ||
+        !oldMatches) {
+      return { ok: false, reason: "stale" };
+    }
+
+    writeSnapshotField_(trackerSheet, snapshot, pending.field, value);
+    return { ok: true, snapshot: snapshot, oldValue: currentValue };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// Pending ForceReply edit state, one per chat in CacheService.
+function pendingEditKey_(chatId) {
+  return "edit_" + chatId;
+}
+
+function loadPendingEdit_(chatId) {
+  try {
+    const raw = CacheService.getScriptCache().get(pendingEditKey_(chatId));
+    return raw ? JSON.parse(raw) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function savePendingEdit_(chatId, pending) {
+  CacheService.getScriptCache().put(
+    pendingEditKey_(chatId),
+    JSON.stringify(pending),
+    EDIT_PENDING_TTL_SECONDS
+  );
+}
+
+function clearPendingEdit_(chatId) {
+  try { CacheService.getScriptCache().remove(pendingEditKey_(chatId)); } catch (ignored) {}
+}
+
+// Sends the ForceReply prompt for one field and stores pending state.
+// Telegram reply_markup is either inline buttons or force_reply, never
+// both, so cancelling is /cancel (or just sending something else, which
+// clears the prompt and is handled normally).
+function promptForEdit_(chatId, messageId, snapshot, field, origin, page, errorText, existingPending) {
+  const label = EDIT_FIELD_LABELS[field].toLowerCase();
+  const current = displayEditValue(field, snapshotFieldValue(snapshot, field));
+  const hints = {
+    amount: "e.g. 12.50 or $0",
+    date: "yyyy-MM-dd, today or yesterday",
+    merchant: "or - to clear it",
+    paymentMethod: "or - to clear it",
+    description: "the new description"
+  };
+  const text =
+    (errorText ? "⚠️ " + errorText + "\n\n" : "") +
+    "✏️ Send the new " + label + " for <b>" +
+    escapeHtml(singleLine(snapshot.description)) + "</b> (current: " +
+    escapeHtml(current) + "), " + (hints[field] || "") +
+    ".\nReply to this message. /cancel to cancel; expires in 5 minutes.";
+  const result = telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML",
+    reply_markup: {
+      force_reply: true,
+      input_field_placeholder: "New " + label
+    }
+  });
+
+  if (!result || !result.result || !result.result.message_id) {
+    clearPendingEdit_(chatId);
+    sendTelegramMessage(chatId, "⚠️ Couldn't start that edit. Tap Edit again.");
+    return;
+  }
+
+  savePendingEdit_(chatId, {
+    transactionId: snapshot.transactionId || "",
+    rowNum: snapshot.rowNum,
+    fingerprint: snapshot.fingerprint,
+    field: field,
+    origin: origin,
+    page: page,
+    messageId: messageId,
+    promptMessageId: result.result.message_id,
+    description: snapshot.description,
+    oldValue: existingPending
+      ? existingPending.oldValue
+      : snapshotFieldValue(snapshot, field),
+    expiresAt: existingPending
+      ? existingPending.expiresAt
+      : Date.now() + EDIT_PENDING_TTL_SECONDS * 1000
+  });
+}
+
+function handlePendingEditReply_(chatId, message, pending) {
+  const validation = parseEditValue(
+    pending.field, message.text || message.caption || "", todaySg()
+  );
+
+  if (!validation.ok) {
+    // Ask again with a fresh prompt; expiry and old value carry over.
+    const snapshot = {
+      transactionId: pending.transactionId,
+      rowNum: pending.rowNum,
+      fingerprint: pending.fingerprint,
+      description: pending.description || "expense"
+    };
+    snapshot[EDIT_FIELD_SNAPSHOT_KEYS[pending.field]] = pending.oldValue;
+    promptForEdit_(
+      chatId, pending.messageId, snapshot, pending.field,
+      pending.origin, pending.page, validation.message, pending
+    );
+    return;
+  }
+
+  const result = applyPromptEdit_(pending, validation.value);
+  clearPendingEdit_(chatId);
+
+  if (!result.ok) {
+    sendTelegramMessage(
+      chatId,
+      "⚠️ That row has changed since the prompt was sent, so I didn't touch it. Tap Edit again."
+    );
+    return;
+  }
+
+  const snapshot = result.snapshot;
+  const buttonRef = snapshot.transactionId || snapshot.rowNum;
+  const changeNote = formatChangeNote(pending.field, result.oldValue, validation.value);
+
+  renderExpenseMessage_(
+    chatId, pending.messageId, "<b>✅ Updated!</b>\n" + changeNote, snapshot,
+    buildKeyboard(
+      buttonRef, true, snapshot.fingerprint,
+      pending.origin === "l" ? pending.page : undefined
+    )
+  );
+  editTelegramMessage(chatId, pending.promptMessageId, "✅ " + changeNote);
+}
+
+// Latest tracker entries, latest first, as snapshots for /recent.
+function getRecentEntries_() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheetByName(TRACKER_TAB);
+
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  const rows = sheet
+    .getRange(2, 1, sheet.getLastRow() - 1, COL.BATCH_ID)
+    .getValues();
+  const entries = [];
+
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const snapshot = snapshotFromValues_(rows[i], i + 2);
+
+    if (singleLine(snapshot.description) || Number.isFinite(snapshot.amount)) {
+      entries.push(snapshot);
+    }
+  }
+
+  return entries;
+}
+
+function sendRecentList_(chatId, page, messageId) {
+  const pageData = paginateRecent(getRecentEntries_(), page, RECENT_PAGE_SIZE);
+  const text = buildRecentMessage(pageData);
+  const keyboard = buildRecentKeyboard(pageData);
+
+  if (messageId) {
+    editTelegramMessage(chatId, messageId, text, keyboard);
+  } else {
+    telegramApi_("sendMessage", {
+      chat_id: chatId,
+      text: text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard }
+    });
   }
 }
 
@@ -591,22 +974,55 @@ function persistMcc_(parsedAction, snapshot, mcc) {
   }
 }
 
-// Callback data formats. New buttons carry the transaction ID with a
-// one-letter action and bucket code, well within Telegram's 64-byte
-// callback_data limit (longest is reclass at 49 bytes):
-//   c:<uuid>:<fingerprint>            confirm
-//   d:<uuid>:<fingerprint>            delete
-//   m:<uuid>:<fingerprint>            MCC lookup
-//   r:<uuid>:<fingerprint>:<n|w|i>    reclassify bucket
+// Callback data formats. Buttons carry the transaction ID (or a row
+// number for entries without one) with a one-letter action code, well
+// within Telegram's 64-byte callback_data limit (longest ~53 bytes):
+//   c:<ref>:<fingerprint>                  confirm
+//   d:<ref>:<fingerprint>                  delete
+//   m:<ref>:<fingerprint>                  MCC lookup
+//   r:<ref>:<fingerprint>:<n|w|i>          reclassify bucket (locks)
+//   e:<ref>:<fingerprint>:<origin>         open edit menu
+//   f:<ref>:<fingerprint>:<field>:<origin> field menu / ForceReply prompt
+//   B:<ref>:<fingerprint>:<n|w|i>:<origin> set bucket from edit menu
+//   G:<ref>:<fingerprint>:<idx36>:<origin> set category (index in base 36)
+//   A:<ref>:<fingerprint>:<m|p|u>:<origin> amount -1 / +1 / custom prompt
+//   k:<ref>:<fingerprint>[:m]:<origin>     back (m = back to edit menu)
+//   x:<ref>:<fingerprint>                  cancel pending edit
+//   L:<page>                               recent list page
+// <origin> is o<page> from the logged message or l<page> from /recent,
+// so Back and post-edit keyboards return to the right place.
 // Legacy row-number buttons already sitting in chats keep working:
 //   confirm_<row>[_<fingerprint>]        delete_<row>[_<fingerprint>]
 //   mcc_<row>[_<fingerprint>]            reclass_<row>[_<fingerprint>]_<subcategory>
-const CALLBACK_ACTIONS = { c: "confirm", d: "delete", m: "mcc", r: "reclass" };
+const CALLBACK_ACTIONS = {
+  c: "confirm", d: "delete", m: "mcc", r: "reclass", e: "edit",
+  f: "field", B: "setBucket", G: "setCategory", A: "amountAdjust",
+  k: "back", x: "cancelEdit"
+};
 const CALLBACK_BUCKETS = {
   n: "Variable Monthly Needs",
   w: "Variable Monthly Wants",
   i: "Variable Investments"
 };
+const EDIT_FIELD_CODES = {
+  a: "amount", s: "description", b: "bucket", g: "category",
+  t: "date", p: "paymentMethod", h: "merchant"
+};
+
+function callbackCodeFor_(action) {
+  return Object.keys(CALLBACK_ACTIONS)
+    .filter(key => CALLBACK_ACTIONS[key] === action)[0];
+}
+
+function bucketCodeFor_(subcategory) {
+  return Object.keys(CALLBACK_BUCKETS)
+    .filter(key => CALLBACK_BUCKETS[key] === subcategory)[0];
+}
+
+function editFieldCodeFor_(field) {
+  return Object.keys(EDIT_FIELD_CODES)
+    .filter(key => EDIT_FIELD_CODES[key] === field)[0];
+}
 
 function buildCallbackData(action, ref, fingerprint, subcategory) {
   const isTransactionId = typeof ref === "string" && ref.indexOf("-") !== -1;
@@ -618,39 +1034,110 @@ function buildCallbackData(action, ref, fingerprint, subcategory) {
       : `${action}_${ref}${suffix}`;
   }
 
-  const code = Object.keys(CALLBACK_ACTIONS)
-    .filter(key => CALLBACK_ACTIONS[key] === action)[0];
-  let data = `${code}:${ref}:${fingerprint || ""}`;
+  let data = `${callbackCodeFor_(action)}:${ref}:${fingerprint || ""}`;
 
-  if (action === "reclass") {
-    const bucketCode = Object.keys(CALLBACK_BUCKETS)
-      .filter(key => CALLBACK_BUCKETS[key] === subcategory)[0];
-    data += `:${bucketCode}`;
-  }
+  if (action === "reclass") data += `:${bucketCodeFor_(subcategory)}`;
 
   return data;
 }
 
+// Edit-flow callbacks. arg is the field/bucket/category/adjust code;
+// origin is "o" (logged message) or "l" (/recent list) with its page.
+function buildEditCallbackData(action, ref, fingerprint, arg, origin, page) {
+  let data = `${callbackCodeFor_(action)}:${ref}:${fingerprint || ""}`;
+
+  if (arg) data += `:${arg}`;
+  if (origin) data += `:${origin}${page || 0}`;
+
+  return data;
+}
+
+function buildRecentCallbackData(page) {
+  return `L:${page || 0}`;
+}
+
+function emptyCallback_() {
+  return {
+    action: "", rowNum: 0, transactionId: "", fingerprint: "",
+    subcategory: "", category: "", field: "", value: "",
+    origin: "", page: 0
+  };
+}
+
 function parseCallbackData(data) {
   const text = String(data || "");
-  const modern = text.match(
-    /^([cdmr]):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{8})(?::([nwi]))?$/i
-  );
+  const recent = text.match(/^L:(\d+)$/);
 
-  if (modern) {
-    const action = CALLBACK_ACTIONS[modern[1]];
-    const bucketCode = modern[4] || "";
+  if (recent) {
+    const parsed = emptyCallback_();
+    parsed.action = "recent";
+    parsed.page = parseInt(recent[1], 10);
+    return parsed;
+  }
 
-    if (action === "reclass" && !bucketCode) return null;
-    if (action !== "reclass" && bucketCode) return null;
+  const parts = text.split(":");
+  const isModernRef = parts.length >= 3 &&
+    CALLBACK_ACTIONS[parts[0]] &&
+    (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parts[1]) ||
+     /^\d+$/.test(parts[1])) &&
+    /^([0-9a-f]{8})?$/i.test(parts[2]);
 
-    return {
-      action: action,
-      rowNum: 0,
-      transactionId: modern[2],
-      fingerprint: modern[3],
-      subcategory: bucketCode ? CALLBACK_BUCKETS[bucketCode] : ""
-    };
+  if (isModernRef) {
+    const action = CALLBACK_ACTIONS[parts[0]];
+    const rest = parts.slice(3);
+    let origin = "";
+    let page = 0;
+
+    if (rest.length && /^[ol]\d+$/.test(rest[rest.length - 1])) {
+      const originPart = rest.pop();
+      origin = originPart[0];
+      page = parseInt(originPart.slice(1), 10);
+    }
+
+    if (rest.length > 1) return null;
+
+    const arg = rest[0] || "";
+    const parsed = emptyCallback_();
+
+    parsed.action = action;
+    parsed.fingerprint = parts[2];
+    parsed.origin = origin;
+    parsed.page = page;
+
+    if (/^\d+$/.test(parts[1])) parsed.rowNum = parseInt(parts[1], 10);
+    else parsed.transactionId = parts[1];
+
+    // Each action has exactly one valid shape; anything else is stale
+    // or forged and must not act.
+    if (action === "cancelEdit") {
+      if (arg || origin) return null;
+    } else if (action === "confirm" || action === "delete" ||
+        action === "mcc") {
+      if (arg) return null;
+    } else if (action === "reclass") {
+      if (!CALLBACK_BUCKETS[arg] || origin) return null;
+      parsed.subcategory = CALLBACK_BUCKETS[arg];
+    } else if (action === "edit") {
+      if (arg || !origin) return null;
+    } else if (action === "field") {
+      if (!EDIT_FIELD_CODES[arg] || !origin) return null;
+      parsed.field = EDIT_FIELD_CODES[arg];
+    } else if (action === "setBucket") {
+      if (!CALLBACK_BUCKETS[arg] || !origin) return null;
+      parsed.subcategory = CALLBACK_BUCKETS[arg];
+    } else if (action === "setCategory") {
+      const index = /^[0-9a-z]$/.test(arg) ? parseInt(arg, 36) : -1;
+      if (!origin || index < 0 || index >= VALID_CATEGORIES.length) return null;
+      parsed.category = VALID_CATEGORIES[index];
+    } else if (action === "amountAdjust") {
+      if (["m", "p", "u"].indexOf(arg) === -1 || !origin) return null;
+      parsed.value = arg;
+    } else if (action === "back") {
+      if ((arg && arg !== "m") || !origin) return null;
+      parsed.value = arg;
+    }
+
+    return parsed;
   }
 
   const match = text.match(/^(confirm|delete|mcc|reclass)_(\d+)(?:_([0-9a-f]{8}))?(?:_(.+))?$/);
@@ -658,23 +1145,21 @@ function parseCallbackData(data) {
   if (!match) return null;
 
   const action = match[1];
-  const rowNum = parseInt(match[2], 10);
-  const fingerprint = match[3] || "";
   const rest = match[4] || "";
+  const parsed = emptyCallback_();
+
+  parsed.action = action;
+  parsed.rowNum = parseInt(match[2], 10);
+  parsed.fingerprint = match[3] || "";
 
   if (action === "reclass") {
     if (!rest) return null;
-    return {
-      action: action, rowNum: rowNum, transactionId: "",
-      fingerprint: fingerprint, subcategory: rest
-    };
+    parsed.subcategory = rest;
+    return parsed;
   }
 
   if (rest) return null;
-  return {
-    action: action, rowNum: rowNum, transactionId: "",
-    fingerprint: fingerprint, subcategory: ""
-  };
+  return parsed;
 }
 
 // Short stable hash of a tracker row's identity fields. Not cryptographic;
@@ -1161,6 +1646,190 @@ function resolveExpenseDate(parserDate, todayStr) {
   return ageMs <= 370 * 24 * 60 * 60 * 1000 ? value : null;
 }
 
+// ==============================================================================
+// Edit-flow pure helpers: value validation, pending-prompt decisions and
+// /recent paging. All unit-tested; sheet/Telegram work lives elsewhere.
+// ==============================================================================
+const EDIT_FIELD_LABELS = {
+  amount: "Amount", description: "Description", bucket: "Bucket",
+  category: "Category", date: "Date", paymentMethod: "Payment method",
+  merchant: "Merchant"
+};
+
+function addDaysToDateStr(dateStr, deltaDays) {
+  const date = new Date(Date.parse(dateStr + "T00:00:00Z") + deltaDays * 86400000);
+  return date.toISOString().slice(0, 10);
+}
+
+// Validates one edited field value from a ForceReply reply. Amount rules
+// match logging: explicit 0 allowed, negatives rejected (refunds are a
+// later decision), cents rounded, same sanity cap. Dates accept
+// yyyy-MM-dd, today and yesterday, under the same future/stale rules as
+// parser dates. Merchant/payment accept "-" to clear the field.
+function parseEditValue(field, text, todayStr) {
+  const value = singleLine(text);
+
+  if (field === "amount") {
+    const cleaned = value.replace(/^\$/, "").replace(/,/g, "").trim();
+
+    if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) {
+      return { ok: false, message: "Send just the new amount, e.g. 12.50 or $0." };
+    }
+
+    const amount = normalizeAmount(cleaned);
+    return amount === null
+      ? { ok: false, message: "That amount doesn't look right. Send e.g. 12.50 or $0." }
+      : { ok: true, value: amount };
+  }
+
+  if (field === "date") {
+    const lower = value.toLowerCase();
+    const candidate = lower === "today" ? todayStr
+      : lower === "yesterday" ? addDaysToDateStr(todayStr, -1)
+      : value;
+    const dateStr = resolveExpenseDate(candidate, todayStr);
+
+    return dateStr === null
+      ? { ok: false, message: "Send a date as yyyy-MM-dd, today or yesterday. Future dates don't work." }
+      : { ok: true, value: dateStr };
+  }
+
+  if (field === "bucket") {
+    const short = {
+      needs: "Variable Monthly Needs",
+      wants: "Variable Monthly Wants",
+      investments: "Variable Investments"
+    };
+    const bucket = short[value.toLowerCase()] ||
+      (isValidSubcategory(value) ? value : "");
+    return bucket
+      ? { ok: true, value: bucket }
+      : { ok: false, message: "Send Needs, Wants or Investments." };
+  }
+
+  if (field === "category") {
+    const match = VALID_CATEGORIES.filter(
+      c => c.toLowerCase() === value.toLowerCase()
+    )[0];
+    return match
+      ? { ok: true, value: match }
+      : { ok: false, message: "Send one of: " + VALID_CATEGORIES.join(", ") + "." };
+  }
+
+  if (field === "description" || field === "merchant" || field === "paymentMethod") {
+    if ((field === "merchant" || field === "paymentMethod") &&
+        (value === "-" || value.toLowerCase() === "none")) {
+      return { ok: true, value: "" };
+    }
+
+    const maxLength = field === "description" ? 120 : 80;
+
+    if (!value) {
+      return { ok: false, message: "Send the new " + EDIT_FIELD_LABELS[field].toLowerCase() + "." };
+    }
+
+    if (value.length > maxLength) {
+      return { ok: false, message: "Keep it under " + maxLength + " characters." };
+    }
+
+    return { ok: true, value: value };
+  }
+
+  return { ok: false, message: "That field can't be edited." };
+}
+
+// What to do with an incoming message when a ForceReply edit prompt may
+// be pending. Only a reply to the prompt message is an edit value; every
+// other message clears the prompt and is processed normally, so a genuine
+// expense or command is never swallowed. An expired prompt reply fails
+// safe with a clear message instead of writing.
+function decidePendingEdit(pending, incoming, nowMs) {
+  if (!pending || !pending.field) return "none";
+
+  const replyToPrompt = Boolean(
+    incoming && incoming.replyToMessageId && pending.promptMessageId &&
+    String(incoming.replyToMessageId) === String(pending.promptMessageId)
+  );
+  const expired = !pending.expiresAt || nowMs > Number(pending.expiresAt);
+
+  if (expired) return replyToPrompt ? "expired-reply" : "process-clear";
+
+  const text = singleLine(incoming && incoming.text).toLowerCase();
+
+  if ((incoming && incoming.command === "cancel") || text === "cancel") {
+    return "cancel";
+  }
+
+  return replyToPrompt ? "edit" : "process-clear";
+}
+
+function displayEditValue(field, value) {
+  if (field === "amount") return formatMoney(value);
+  const text = singleLine(value);
+  return text || "(blank)";
+}
+
+function formatChangeNote(field, oldValue, newValue) {
+  return "✏️ <b>" + EDIT_FIELD_LABELS[field] + ":</b> " +
+    escapeHtml(displayEditValue(field, oldValue)) + " -> " +
+    escapeHtml(displayEditValue(field, newValue));
+}
+
+// Quick-adjust result, or null when it would go below $0 or over the cap.
+function adjustAmount(currentAmount, delta) {
+  const next = Math.round((Number(currentAmount) + delta) * 100) / 100;
+  return next < 0 ? null : normalizeAmount(next);
+}
+
+function shortBucketName(subcategory) {
+  return String(subcategory || "")
+    .replace("Variable Monthly ", "")
+    .replace("Variable ", "");
+}
+
+const RECENT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function formatRecentDate(dateStr) {
+  const match = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return singleLine(dateStr);
+  return Number(match[3]) + " " + RECENT_MONTHS[Number(match[2]) - 1];
+}
+
+function truncateLabel(text, maxLength) {
+  const value = singleLine(text);
+  return value.length <= maxLength
+    ? value
+    : value.slice(0, maxLength - 1).trim() + "…";
+}
+
+// One /recent button label: date, description, amount, bucket/category.
+function recentEntryLabel(entry) {
+  const kind = [shortBucketName(entry.subcategory), entry.category]
+    .filter(Boolean).join("/");
+  return truncateLabel(
+    formatRecentDate(entry.date) + " · " + singleLine(entry.description) +
+    " · " + formatMoney(entry.amount) + (kind ? " · " + kind : ""),
+    60
+  );
+}
+
+// Entries arrive latest-first. Page is clamped into range so a stale
+// pagination button after deletions lands on a real page.
+function paginateRecent(entries, page, pageSize) {
+  const size = pageSize || RECENT_PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil((entries || []).length / size));
+  const clamped = Math.min(Math.max(0, page || 0), totalPages - 1);
+
+  return {
+    page: clamped,
+    totalPages: totalPages,
+    entries: (entries || []).slice(clamped * size, clamped * size + size),
+    hasNewer: clamped > 0,
+    hasOlder: clamped < totalPages - 1
+  };
+}
+
 // Neutralise spreadsheet formula injection: a cell starting with =, +, -
 // or @ would otherwise be evaluated as a formula by Sheets.
 function sanitizeSheetCell(value) {
@@ -1186,7 +1855,8 @@ function buildLoggedMessage(
   merchant,
   mccText,
   paymentMethod,
-  category
+  category,
+  dateStr
 ) {
   const stats = getSubcategoryStats(subcategory);
   const safeAmount = Number.isFinite(Number(amount)) ? Number(amount) : 0;
@@ -1197,10 +1867,12 @@ function buildLoggedMessage(
   const safePaymentMethod = singleLine(paymentMethod);
   const safeMccText = singleLine(mccText);
   const safeCategory = singleLine(category);
+  const safeDate = singleLine(dateStr);
 
   return (
     `${header}\n\n` +
     `📝 <b>Item:</b> ${escapeHtml(singleLine(description))}\n` +
+    (safeDate ? `📅 <b>Date:</b> ${escapeHtml(safeDate)}\n` : "") +
     (safeMerchant ? `🏪 <b>Merchant:</b> ${escapeHtml(safeMerchant)}\n` : "") +
     (safePaymentMethod ? `💳 <b>Payment Method:</b> ${escapeHtml(safePaymentMethod)}\n` : "") +
     (safeMccText ? `🔎 <b>MCC:</b> ${escapeHtml(safeMccText)}\n` : "") +
@@ -1326,8 +1998,10 @@ function buildHelpMessage() {
     "Send an expense as text (\"Kopi $1.50 DBS Visa\") or a PayNow/bank screenshot to log it.\n\n" +
     "/today — today's spending by bucket\n" +
     "/summary — remaining budget and daily quota\n" +
+    "/recent or /edit — list recent expenses and tap one to edit it\n" +
     "/undo — delete the last logged expense\n" +
-    "/help — this message"
+    "/help — this message\n\n" +
+    "You can also tap Edit on any logged-expense message to fix its amount, description, bucket, category, date, payment method or merchant."
   );
 }
 
@@ -1401,7 +2075,12 @@ function undoLastExpense() {
 // ==============================================================================
 // ref is a transaction ID for new messages; a row number still works
 // for legacy callers and produces the legacy callback format.
-function buildKeyboard(ref, includeMcc, fingerprint) {
+// backPage, when a number, adds a Back-to-/recent row (post-edit from
+// the list); leave undefined on the logged message itself.
+function buildKeyboard(ref, includeMcc, fingerprint, backPage) {
+  const fromRecent = typeof backPage === "number";
+  const origin = fromRecent ? "l" : "o";
+  const page = fromRecent ? backPage : 0;
   const keyboard = [
     [
       { text: "➡️ Needs", callback_data: buildCallbackData("reclass", ref, fingerprint, "Variable Monthly Needs") },
@@ -1410,17 +2089,161 @@ function buildKeyboard(ref, includeMcc, fingerprint) {
     ],
     [
       { text: "✅ Confirm", callback_data: buildCallbackData("confirm", ref, fingerprint) },
-      { text: "❌ Undo", callback_data: buildCallbackData("delete", ref, fingerprint) }
+      { text: "✏️ Edit", callback_data: buildEditCallbackData("edit", ref, fingerprint, "", origin, page) },
+      { text: "❌ Undo", callback_data: fromRecent
+          ? buildEditCallbackData("delete", ref, fingerprint, "", origin, page)
+          : buildCallbackData("delete", ref, fingerprint) }
     ]
   ];
 
   if (includeMcc) {
     keyboard.unshift([
-      { text: "🔎 Check MCC", callback_data: buildCallbackData("mcc", ref, fingerprint) }
+      { text: "🔎 Check MCC", callback_data: fromRecent
+          ? buildEditCallbackData("mcc", ref, fingerprint, "", origin, page)
+          : buildCallbackData("mcc", ref, fingerprint) }
+    ]);
+  }
+
+  if (typeof backPage === "number") {
+    keyboard.push([
+      { text: "↩️ Back to recent", callback_data: buildRecentCallbackData(backPage) }
     ]);
   }
 
   return keyboard;
+}
+
+// Field menu behind the Edit button. Two buttons per row keeps labels
+// readable at phone width.
+function buildEditKeyboard(ref, fingerprint, origin, page) {
+  const field = (label, name) => ({
+    text: label,
+    callback_data: buildEditCallbackData(
+      "field", ref, fingerprint, editFieldCodeFor_(name), origin, page
+    )
+  });
+
+  return [
+    [field("💰 Amount", "amount"), field("📝 Description", "description")],
+    [field("🏷️ Bucket", "bucket"), field("🗂️ Category", "category")],
+    [field("📅 Date", "date"), field("💳 Payment", "paymentMethod")],
+    [
+      field("🏪 Merchant", "merchant"),
+      {
+        text: "↩️ Back",
+        callback_data: buildEditCallbackData("back", ref, fingerprint, "", origin, page)
+      }
+    ]
+  ];
+}
+
+function buildBucketKeyboard(ref, fingerprint, currentBucket, origin, page) {
+  const button = subcategory => ({
+    text: (subcategory === currentBucket ? "✓ " : "") + shortBucketName(subcategory),
+    callback_data: buildEditCallbackData(
+      "setBucket", ref, fingerprint, bucketCodeFor_(subcategory), origin, page
+    )
+  });
+
+  return [
+    [button("Variable Monthly Needs"), button("Variable Monthly Wants")],
+    [button("Variable Investments")],
+    [{
+      text: "↩️ Back",
+      callback_data: buildEditCallbackData("back", ref, fingerprint, "m", origin, page)
+    }]
+  ];
+}
+
+// Short button labels for the 13 categories; stored values stay exact.
+const CATEGORY_SHORT_LABELS = {
+  "Food & Drink": "Food", "Groceries": "Groceries", "Transport": "Transport",
+  "Shopping": "Shopping", "Entertainment": "Fun", "Health": "Health",
+  "Home": "Home", "Bills & Utilities": "Bills", "Travel": "Travel",
+  "Education": "Education", "Gifts & Social": "Gifts",
+  "Investments": "Investments", "Other": "Other"
+};
+
+function buildCategoryKeyboard(ref, fingerprint, currentCategory, origin, page) {
+  const keyboard = [];
+
+  for (let i = 0; i < VALID_CATEGORIES.length; i += 2) {
+    const row = VALID_CATEGORIES.slice(i, i + 2).map((category, offset) => ({
+      text: (category === currentCategory ? "✓ " : "") +
+        CATEGORY_SHORT_LABELS[category],
+      callback_data: buildEditCallbackData(
+        "setCategory", ref, fingerprint, (i + offset).toString(36), origin, page
+      )
+    }));
+    keyboard.push(row);
+  }
+
+  keyboard.push([{
+    text: "↩️ Back",
+    callback_data: buildEditCallbackData("back", ref, fingerprint, "m", origin, page)
+  }]);
+
+  return keyboard;
+}
+
+function buildAmountKeyboard(ref, fingerprint, origin, page) {
+  const adjust = (label, code) => ({
+    text: label,
+    callback_data: buildEditCallbackData("amountAdjust", ref, fingerprint, code, origin, page)
+  });
+
+  return [
+    [adjust("− $1", "m"), adjust("+ $1", "p")],
+    [adjust("✏️ Custom amount", "u")],
+    [{
+      text: "↩️ Back",
+      callback_data: buildEditCallbackData("back", ref, fingerprint, "m", origin, page)
+    }]
+  ];
+}
+
+// /recent list keyboard: one button per entry into the edit menu, plus
+// Older/Newer paging. Entries without a transaction ID use their row
+// number with the fingerprint guard.
+function buildRecentKeyboard(pageData) {
+  const keyboard = pageData.entries.map(entry => [{
+    text: recentEntryLabel(entry),
+    callback_data: buildEditCallbackData(
+      "edit", entry.transactionId || entry.rowNum, entry.fingerprint,
+      "", "l", pageData.page
+    )
+  }]);
+  const nav = [];
+
+  if (pageData.hasNewer) {
+    nav.push({
+      text: "◀ Newer",
+      callback_data: buildRecentCallbackData(pageData.page - 1)
+    });
+  }
+
+  if (pageData.hasOlder) {
+    nav.push({
+      text: "Older ▶",
+      callback_data: buildRecentCallbackData(pageData.page + 1)
+    });
+  }
+
+  if (nav.length) keyboard.push(nav);
+
+  return keyboard;
+}
+
+function buildRecentMessage(pageData) {
+  if (!pageData.entries.length) {
+    return "<b>🕘 Recent expenses</b>\n\nNothing logged yet. Send an expense to get started.";
+  }
+
+  return (
+    "<b>🕘 Recent expenses</b> (page " + (pageData.page + 1) +
+    " of " + pageData.totalPages + ")\n\n" +
+    "Tap an entry to edit it."
+  );
 }
 
 // One Telegram API helper: HTML parse mode, uniform error logging, and
