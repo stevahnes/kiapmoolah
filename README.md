@@ -7,7 +7,7 @@ merchant, payment method, budget bucket and category with OpenAI, appends a row 
 Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, edit any field, confirm, undo, or look up the
 merchant's MCC. A daily 8am summary reports Needs/Wants/Investments
-remaining. Commands: `/today`, `/summary`, `/recent`, `/edit`, `/undo`,
+remaining. Commands: `/budget`, `/today`, `/summary`, `/recent`, `/edit`, `/undo`,
 `/help`.
 
 The whole bot is one Google Apps Script file: [`kiapmoolah.gs`](kiapmoolah.gs).
@@ -59,7 +59,26 @@ Audit findings and planned improvements are tracked in
    under lock before writing, then updates the original message in place
    with a before -> after note and refreshed budget.
 7. Budget stats come from a dashboard tab; the daily summary is a
-   time-driven trigger (`sendDailySummary`).
+   time-driven trigger (`sendDailySummary`) and includes a pace line
+   for Needs/Wants.
+8. `/budget` shows the month per bucket: budget, spent, remaining,
+   percent used, pace versus the elapsed month, projected month-end
+   spend at the current pace (withheld on day 1-2, where it would be
+   noise), days left and safe daily spend, plus a category breakdown
+   for the month (blank category shows as Uncategorized, so historical
+   rows never distort a real category). Today/Week/Month/Refresh
+   buttons switch views in the same message; the week runs Monday to
+   Sunday. A bucket's monthly budget is derived as dashboard remaining
+   plus this month's tracker spend, since the dashboard stores only
+   remaining.
+9. Budget alerts: when a log, bulk confirm or edit pushes a bucket
+   across 80%, 90% or 100% of its monthly budget, an alert line is
+   appended to the confirmation showing percent used and remaining or
+   over amount. Each threshold fires once per bucket per month (state
+   in Script Properties, keyed by month); dipping below and
+   re-crossing does not re-fire, and being already above a threshold
+   does not spam on deploy. Jumping several thresholds at once alerts
+   once, at the highest.
 
 Buckets are exactly three: `Variable Monthly Needs`,
 `Variable Monthly Wants`, `Variable Investments`. Category is a second,

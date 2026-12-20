@@ -41,6 +41,15 @@ const {
   buildBulkPreviewKeyboard,
   buildBulkPreviewMessage,
   buildBulkSummaryMessage,
+  aggregatePeriod,
+  alertDeltasForChange,
+  budgetAlertKey,
+  budgetPace,
+  buildBudgetKeyboard,
+  buildBudgetMessage,
+  decideBudgetAlerts,
+  formatBudgetAlerts,
+  periodRange,
   buildUndoBatchCallbackData,
   bulkTotals,
   descriptionsSimilar,
@@ -245,15 +254,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, batchId: "", batchFingerprint: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -427,7 +436,7 @@ test("transaction ID callbacks round-trip within the 64-byte limit", () => {
         fingerprint: "abcd1234",
         subcategory: expectedBucket,
         category: "", field: "", value: "", origin: "", page: 0,
-        previewId: "", index: -1, batchId: "", batchFingerprint: "",
+        previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "",
       }
     );
   }
@@ -534,7 +543,7 @@ test("edit callbacks round-trip within the 64-byte limit", () => {
     {
       action: "recent", rowNum: 0, transactionId: "", fingerprint: "",
       subcategory: "", category: "", field: "", value: "", origin: "", page: 2,
-      previewId: "", index: -1, batchId: "", batchFingerprint: "",
+      previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "",
     }
   );
 });
@@ -943,4 +952,146 @@ test("bulk keyboards offer per-entry edit/remove and confirm/cancel", () => {
   for (const kb of [preview, menu, categories, amount]) {
     assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
   }
+});
+
+
+test("periodRange covers today, Monday-Sunday week and month", () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(periodRange("today", "2026-12-21"))),
+    { start: "2026-12-21", end: "2026-12-21" });
+  // 2026-12-21 is a Monday; 2026-12-20 the Sunday before.
+  assert.deepEqual(JSON.parse(JSON.stringify(periodRange("week", "2026-12-21"))),
+    { start: "2026-12-21", end: "2026-12-27" });
+  assert.deepEqual(JSON.parse(JSON.stringify(periodRange("week", "2026-12-20"))),
+    { start: "2026-12-14", end: "2026-12-20" });
+  assert.deepEqual(JSON.parse(JSON.stringify(periodRange("month", "2026-02-10"))),
+    { start: "2026-02-01", end: "2026-02-28" });
+});
+
+test("aggregatePeriod sums buckets and categories, blank is Uncategorized", () => {
+  const rows = [
+    { dateStr: "2026-12-01", subcategory: "Variable Monthly Needs", amount: 10, category: "Food & Drink" },
+    { dateStr: "2026-12-02", subcategory: "Variable Monthly Needs", amount: 5, category: "" },
+    { dateStr: "2026-12-02", subcategory: "Variable Monthly Wants", amount: 20, category: "Food & Drink" },
+    { dateStr: "2026-11-30", subcategory: "Variable Monthly Needs", amount: 99, category: "Food & Drink" },
+    { dateStr: "2026-12-03", subcategory: "Bogus", amount: 99, category: "Other" },
+  ];
+  const agg = aggregatePeriod(rows, periodRange("month", "2026-12-21"));
+  assert.equal(agg.byBucket["Variable Monthly Needs"], 15);
+  assert.equal(agg.byBucket["Variable Monthly Wants"], 20);
+  assert.equal(agg.total, 35);
+  assert.equal(agg.count, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(agg.categories)), [
+    { name: "Food & Drink", amount: 30 },
+    { name: "Uncategorized", amount: 5 },
+  ]);
+});
+
+test("budgetPace projects, guards early month, overspend and zero budget", () => {
+  const pace = budgetPace(310, 155, "2026-12-16");
+  assert.equal(pace.pctUsed, 50);
+  assert.equal(pace.daysLeft, 16);
+  assert.ok(Math.abs(pace.projected - 155 / 16 * 31) < 1e-9);
+  assert.ok(Math.abs(pace.safeDaily - 155 / 16) < 1e-9);
+
+  assert.equal(budgetPace(310, 50, "2026-12-01").projected, null);
+  assert.equal(budgetPace(310, 50, "2026-12-02").projected, null);
+  assert.ok(budgetPace(310, 50, "2026-12-03").projected > 0);
+
+  const over = budgetPace(100, 130, "2026-12-21");
+  assert.equal(over.remaining, -30);
+  assert.equal(over.overBy, 30);
+  assert.equal(over.safeDaily, 0);
+  assert.equal(over.pctUsed, 130);
+
+  const zero = budgetPace(0, 10, "2026-12-21");
+  assert.equal(zero.pctUsed, null);
+});
+
+test("buildBudgetMessage renders month pace and period views", () => {
+  const month = buildBudgetMessage("month", [
+    { name: "Variable Monthly Needs", budget: 1000, spent: 620, remaining: 380 },
+    { name: "Variable Monthly Wants", budget: 500, spent: 550, remaining: -50 },
+    { name: "Variable Investments", budget: 2000, spent: 0, remaining: 2000 },
+  ], [{ name: "Food & Drink", amount: 300 }, { name: "Uncategorized", amount: 40 }],
+  "2026-12-21", 1170);
+  assert.match(month, /Budget — Dec 2026/);
+  assert.match(month, /Needs<\/b> \$620\.00 of \$1,000\.00 \(62% used\)/);
+  assert.match(month, /safe \$/);
+  assert.match(month, /projected \$/);
+  assert.match(month, /Over by \$50\.00/);
+  assert.match(month, /Uncategorized/);
+
+  const week = buildBudgetMessage("week", [
+    { name: "Variable Monthly Needs", spent: 30 },
+    { name: "Variable Monthly Wants", spent: 12 },
+    { name: "Variable Investments", spent: 0 },
+  ], [{ name: "Transport", amount: 12 }], "2026-12-21", 42);
+  assert.match(week, /This week/);
+  assert.match(week, /Total: <b>\$42\.00<\/b>/);
+});
+
+test("budget keyboard callbacks parse strictly within 64 bytes", () => {
+  const kb = buildBudgetKeyboard("month");
+  assert.equal(kb[0].map((b) => b.callback_data).join(","),
+    "B:today,B:week,B:month,B:month");
+  assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
+  assert.equal(parseCallbackData("B:week").action, "budget");
+  assert.equal(parseCallbackData("B:week").view, "week");
+  assert.equal(parseCallbackData("B:year"), null);
+  assert.equal(parseCallbackData("B:week:extra"), null);
+  assert.equal(parseCallbackData("B:"), null);
+});
+
+test("decideBudgetAlerts fires once per threshold per month", () => {
+  const state = (before, after) => [{
+    name: "Variable Monthly Wants", budget: 100,
+    spentBefore: before, spentAfter: after,
+  }];
+
+  let d = decideBudgetAlerts("2026-12", state(79, 81), []);
+  assert.equal(d.alerts.length, 1);
+  assert.equal(d.alerts[0].threshold, 80);
+  assert.equal(d.keysToMark.join(","),
+    budgetAlertKey("2026-12", "Variable Monthly Wants", 80));
+
+  // Already fired: no repeat, even after dipping and re-crossing.
+  d = decideBudgetAlerts("2026-12", state(79, 85),
+    [budgetAlertKey("2026-12", "Variable Monthly Wants", 80)]);
+  assert.equal(d.alerts.length, 0);
+
+  // No spam above threshold; already-above does not fire on deploy.
+  assert.equal(decideBudgetAlerts("2026-12", state(85, 88), []).alerts.length, 0);
+  assert.equal(decideBudgetAlerts("2026-12", state(95, 96), []).alerts.length, 0);
+
+  // Jump across several: one alert at highest, all marked.
+  d = decideBudgetAlerts("2026-12", state(70, 105), []);
+  assert.equal(d.alerts.length, 1);
+  assert.equal(d.alerts[0].threshold, 100);
+  assert.equal(d.keysToMark.length, 3);
+  assert.match(formatBudgetAlerts(d.alerts), /Wants at 105%.*over by \$5\.00/);
+
+  // Drops and zero budget never alert.
+  assert.equal(decideBudgetAlerts("2026-12", state(90, 50), []).alerts.length, 0);
+  assert.equal(decideBudgetAlerts("2026-12",
+    [{ name: "Variable Monthly Needs", budget: 0, spentBefore: 0, spentAfter: 10 }],
+    []).alerts.length, 0);
+});
+
+test("alertDeltasForChange tracks bucket moves and month boundaries", () => {
+  const today = "2026-12-21";
+  assert.deepEqual(JSON.parse(JSON.stringify(alertDeltasForChange(null,
+    { date: "2026-12-21", subcategory: "Variable Monthly Needs", amount: 10 }, today))),
+    { "Variable Monthly Needs": 10 });
+  assert.deepEqual(JSON.parse(JSON.stringify(alertDeltasForChange(
+    { date: "2026-12-21", subcategory: "Variable Monthly Needs", amount: 10 },
+    { date: "2026-12-21", subcategory: "Variable Monthly Wants", amount: 12 }, today))),
+    { "Variable Monthly Needs": -10, "Variable Monthly Wants": 12 });
+  // Moving an entry out of the current month cannot alert.
+  assert.deepEqual(JSON.parse(JSON.stringify(alertDeltasForChange(
+    { date: "2026-12-21", subcategory: "Variable Monthly Needs", amount: 10 },
+    { date: "2026-11-21", subcategory: "Variable Monthly Needs", amount: 10 }, today))),
+    { "Variable Monthly Needs": -10 });
+  assert.deepEqual(JSON.parse(JSON.stringify(alertDeltasForChange(null,
+    { date: "2026-11-21", subcategory: "Variable Monthly Needs", amount: 10 }, today))),
+    {});
 });
