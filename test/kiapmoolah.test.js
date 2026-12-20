@@ -46,6 +46,18 @@ const {
   budgetAlertKey,
   budgetPace,
   buildBudgetKeyboard,
+  buildTemplateCallbackData,
+  buildTemplateRow,
+  buildTemplatesKeyboard,
+  buildTemplatesMessage,
+  copiedExpenseFields,
+  decideQuickTemplateLog,
+  findTemplateByName,
+  planTemplateSave,
+  selectRepeatEntry,
+  templateFromRow,
+  templateFromSnapshot,
+  validateTemplateName,
   buildBudgetMessage,
   decideBudgetAlerts,
   formatBudgetAlerts,
@@ -254,15 +266,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs", category: "", field: "", value: "", origin: "", page: 0, previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "" }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -436,7 +448,7 @@ test("transaction ID callbacks round-trip within the 64-byte limit", () => {
         fingerprint: "abcd1234",
         subcategory: expectedBucket,
         category: "", field: "", value: "", origin: "", page: 0,
-        previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "",
+        previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "",
       }
     );
   }
@@ -543,7 +555,7 @@ test("edit callbacks round-trip within the 64-byte limit", () => {
     {
       action: "recent", rowNum: 0, transactionId: "", fingerprint: "",
       subcategory: "", category: "", field: "", value: "", origin: "", page: 2,
-      previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "",
+      previewId: "", index: -1, view: "", batchId: "", batchFingerprint: "", templateId: "",
     }
   );
 });
@@ -1094,4 +1106,150 @@ test("alertDeltasForChange tracks bucket moves and month boundaries", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(alertDeltasForChange(null,
     { date: "2026-11-21", subcategory: "Variable Monthly Needs", amount: 10 }, today))),
     {});
+});
+
+
+const TEMPLATE_FIXTURE = {
+  id: "abcd1234",
+  name: "kopi",
+  amount: 1.5,
+  description: "Kopi",
+  subcategory: "Variable Monthly Needs",
+  category: "Food & Drink",
+  paymentMethod: "DBS Visa",
+  merchant: "Kopitiam",
+  rowNum: 2
+};
+
+test("validateTemplateName keeps names typeable and unambiguous", () => {
+  assert.equal(validateTemplateName("  kopi ").name, "kopi");
+  assert.equal(validateTemplateName("").ok, false);
+  assert.equal(validateTemplateName("/kopi").ok, false);
+  assert.equal(validateTemplateName("12.50").ok, false);
+  assert.equal(validateTemplateName("x".repeat(41)).ok, false);
+});
+
+test("template row mapping round-trips and sanitises cells", () => {
+  const row = buildTemplateRow(
+    Object.assign({}, TEMPLATE_FIXTURE, { description: "=Kopi" })
+  );
+  assert.equal(row[2], "'=Kopi");
+  const parsed = templateFromRow(buildTemplateRow(TEMPLATE_FIXTURE), 2);
+  for (const key of Object.keys(TEMPLATE_FIXTURE)) {
+    assert.equal(parsed[key], TEMPLATE_FIXTURE[key], key);
+  }
+  assert.equal(templateFromRow(["", "", "", "", "", "", "", ""], 3).name, "");
+});
+
+test("templateFromSnapshot defaults blank category to Other", () => {
+  const template = templateFromSnapshot({
+    description: "Old entry", subcategory: "Variable Monthly Wants",
+    amount: 9, category: "", paymentMethod: "", merchant: ""
+  }, "treat", "abcd1234");
+  assert.equal(template.category, "Other");
+  assert.equal(template.name, "treat");
+});
+
+test("planTemplateSave updates same name, caps new names at 20", () => {
+  const existing = [TEMPLATE_FIXTURE];
+  const update = planTemplateSave(existing,
+    Object.assign({}, TEMPLATE_FIXTURE, { id: "ffff0000", name: "KOPI", amount: 2 }));
+  assert.equal(update.action, "update");
+  assert.equal(update.rowNum, 2);
+  assert.equal(update.template.id, "abcd1234");
+  assert.equal(update.template.amount, 2);
+
+  const insert = planTemplateSave(existing,
+    Object.assign({}, TEMPLATE_FIXTURE, { id: "ffff0000", name: "grab" }));
+  assert.equal(insert.action, "insert");
+
+  const full = Array.from({ length: 20 }, (_, i) =>
+    Object.assign({}, TEMPLATE_FIXTURE, { name: "t" + i, rowNum: i + 2 }));
+  const capped = planTemplateSave(full,
+    Object.assign({}, TEMPLATE_FIXTURE, { name: "one-more" }));
+  assert.equal(capped.ok, false);
+  // Updating an existing name still works at the cap.
+  assert.equal(planTemplateSave(full,
+    Object.assign({}, TEMPLATE_FIXTURE, { name: "t0" })).action, "update");
+});
+
+test("quick template log fires only on exact name match", () => {
+  const templates = [TEMPLATE_FIXTURE];
+  assert.equal(decideQuickTemplateLog("kopi", templates), TEMPLATE_FIXTURE);
+  assert.equal(decideQuickTemplateLog("  KOPI ", templates), TEMPLATE_FIXTURE);
+  assert.equal(decideQuickTemplateLog("kopi 2.00", templates), null);
+  assert.equal(decideQuickTemplateLog("kopi please", templates), null);
+  assert.equal(decideQuickTemplateLog("/kopi", templates), null);
+  assert.equal(decideQuickTemplateLog("grab", templates), null);
+  assert.equal(findTemplateByName(templates, "Kopi"), TEMPLATE_FIXTURE);
+});
+
+test("copiedExpenseFields carries fields and fixes blank category", () => {
+  assert.equal(JSON.stringify(copiedExpenseFields(TEMPLATE_FIXTURE)), JSON.stringify({
+    description: "Kopi",
+    subcategory: "Variable Monthly Needs",
+    amount: 1.5,
+    category: "Food & Drink",
+    paymentMethod: "DBS Visa",
+    merchant: "Kopitiam"
+  }));
+  assert.equal(
+    copiedExpenseFields({ description: "X", amount: 1, category: "" }).category,
+    "Other"
+  );
+});
+
+test("selectRepeatEntry picks latest row and flags bulk batches", () => {
+  assert.equal(selectRepeatEntry([]), null);
+  const single = selectRepeatEntry([
+    { description: "Grab", amount: 12.3, batchId: "" },
+    { description: "Kopi", amount: 1.5, batchId: "" }
+  ]);
+  assert.equal(single.entry.description, "Grab");
+  assert.equal(single.wasBatch, false);
+  const batch = selectRepeatEntry([
+    { description: "Lunch", amount: 8.5, batchId: "batch-1" }
+  ]);
+  assert.equal(batch.wasBatch, true);
+});
+
+test("template callbacks and keyboards stay within 64 bytes", () => {
+  assert.equal(buildTemplateCallbackData("templates"), "T:list");
+  assert.equal(buildTemplateCallbackData("templatesManage"), "T:manage");
+  assert.equal(
+    parseCallbackData(buildTemplateCallbackData("templateUse", "abcd1234")).action,
+    "templateUse"
+  );
+  assert.equal(
+    parseCallbackData(buildTemplateCallbackData("templateDelete", "abcd1234")).templateId,
+    "abcd1234"
+  );
+  assert.equal(parseCallbackData("T:abcd1234:x"), null);
+  assert.equal(parseCallbackData("T:nothex!!:u"), null);
+
+  for (const manage of [false, true]) {
+    const keyboard = buildTemplatesKeyboard([TEMPLATE_FIXTURE], manage);
+    for (const row of keyboard) {
+      for (const button of row) {
+        assert.ok(Buffer.byteLength(button.callback_data) <= 64);
+        assert.ok(parseCallbackData(button.callback_data));
+      }
+    }
+  }
+
+  assert.match(buildTemplatesMessage([], false), /No templates yet/);
+  assert.match(buildTemplatesMessage([TEMPLATE_FIXTURE], true), /delete/);
+
+  // Logged-message keyboard gains Save template + Repeat, parseable.
+  const keyboard = buildKeyboard(
+    "123e4567-e89b-12d3-a456-426614174000", true, "abcd1234"
+  );
+  const flat = keyboard.flat();
+  const save = flat.filter(b => b.text.includes("Save template"))[0];
+  const repeat = flat.filter(b => b.text.includes("Repeat"))[0];
+  assert.equal(parseCallbackData(save.callback_data).action, "saveTemplate");
+  assert.equal(parseCallbackData(repeat.callback_data).action, "repeat");
+  for (const button of flat) {
+    assert.ok(Buffer.byteLength(button.callback_data) <= 64);
+  }
 });
