@@ -35,7 +35,6 @@ jobs:
     name: deploy
     needs: test
     if: >-
-      false &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -61,6 +60,7 @@ jobs:
           : "${CLASPRC_JSON:?CLASPRC_JSON secret is not set}"
           : "${SCRIPT_ID:?SCRIPT_ID variable is not set}"
           : "${DEPLOYMENT_ID:?DEPLOYMENT_ID variable is not set}"
+          node -e 'JSON.parse(process.env.CLASPRC_JSON)'
 
       - name: Restore clasp credentials
         run: |
