@@ -49,9 +49,24 @@ const MCC_API_URL = getConfig_("MCC_API_URL", "YOUR_MCC_CHECKER_SERVICE_URL");
 // ==============================================================================
 // 1. MAIN TELEGRAM WEBHOOK HANDLER
 // ==============================================================================
-// Tracker columns (existing layout, unchanged): A date, B subcategory,
-// C amount, D description, E source, F payment method.
-const COL = { DATE: 1, SUBCATEGORY: 2, AMOUNT: 3, DESCRIPTION: 4, SOURCE: 5, PAYMENT_METHOD: 6 };
+// Tracker columns: A date, B subcategory (budget bucket), C amount,
+// D description, E source, F payment method, then schema v2 append-only
+// columns G category, H merchant, I MCC, J transaction ID, K batch ID.
+// A-F are untouched so dashboard formulas keep working.
+const COL = {
+  DATE: 1, SUBCATEGORY: 2, AMOUNT: 3, DESCRIPTION: 4, SOURCE: 5,
+  PAYMENT_METHOD: 6, CATEGORY: 7, MERCHANT: 8, MCC: 9,
+  TRANSACTION_ID: 10, BATCH_ID: 11
+};
+const SCHEMA_V2_HEADERS = ["Category", "Merchant", "MCC", "Transaction ID", "Batch ID"];
+
+// Category is a second, orthogonal dimension to the Needs/Wants/
+// Investments bucket: what the money was for, not how it budgets.
+const VALID_CATEGORIES = [
+  "Food & Drink", "Groceries", "Transport", "Shopping", "Entertainment",
+  "Health", "Home", "Bills & Utilities", "Travel", "Education",
+  "Gifts & Social", "Investments", "Other"
+];
 const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
 const UPDATE_PROCESSING_STALE_MS = 120000;
 const TIME_ZONE = "Asia/Singapore";
@@ -287,6 +302,7 @@ function handleTelegramUpdate_(data) {
     }
 
     parsed.amount = validation.amount;
+    parsed.category = validation.category;
 
     // Default optional fields
     parsed.merchant = parsed.merchant || "";
@@ -295,7 +311,7 @@ function handleTelegramUpdate_(data) {
 
     // Lock around append + row lookup
     const lock = LockService.getScriptLock();
-    let rowNumber;
+    let transactionId = "";
     let rowFingerprint = "";
 
     try {
@@ -308,24 +324,20 @@ function handleTelegramUpdate_(data) {
 
       const todayStr = validation.dateStr;
 
-      // Columns:
-      // A: Date
-      // B: Subcategory
-      // C: Amount
-      // D: Description
-      // E: Source
-      // F: Payment Method
-      trackerSheet.appendRow([
-        todayStr,
-        parsed.subcategory,
-        parsed.amount,
-        sanitizeSheetCell(parsed.description),
-        "Telegram Bot",
-        sanitizeSheetCell(parsed.payment_method)
-      ]);
+      transactionId = Utilities.getUuid();
+      trackerSheet.appendRow(buildTrackerRow({
+        dateStr: todayStr,
+        subcategory: parsed.subcategory,
+        category: parsed.category,
+        amount: parsed.amount,
+        description: parsed.description,
+        merchant: parsed.merchant,
+        paymentMethod: parsed.payment_method,
+        transactionId: transactionId,
+        batchId: ""
+      }));
 
       SpreadsheetApp.flush();
-      rowNumber = trackerSheet.getLastRow();
       rowFingerprint = fingerprintRow(
         todayStr, parsed.subcategory, parsed.amount,
         sanitizeSheetCell(parsed.description), sanitizeSheetCell(parsed.payment_method)
@@ -349,10 +361,11 @@ function handleTelegramUpdate_(data) {
       parsed.amount,
       parsed.merchant,
       "",
-      parsed.payment_method
+      parsed.payment_method,
+      parsed.category
     );
 
-    sendTelegramWithButtons(chatId, replyMsg, rowNumber, rowFingerprint);
+    sendTelegramWithButtons(chatId, replyMsg, transactionId, rowFingerprint);
 
   }
 }
@@ -409,29 +422,19 @@ function handleCallbackQuery(callback) {
       return;
     }
 
-    const rowNum = parsedAction.rowNum;
+    // New buttons carry a transaction ID and find their row wherever it
+    // has moved. Legacy buttons in old chats carry a row number; the
+    // fingerprint guard below still protects those.
+    const rowNum = parsedAction.transactionId
+      ? findRowByTransactionId_(trackerSheet, parsedAction.transactionId)
+      : parsedAction.rowNum;
 
     if (!Number.isInteger(rowNum) || rowNum <= 1 || rowNum > trackerSheet.getLastRow()) {
       staleRow = true;
     } else {
-      const values = trackerSheet.getRange(rowNum, 1, 1, 6).getValues()[0];
-      snapshot = {
-        date: values[COL.DATE - 1] instanceof Date
-          ? Utilities.formatDate(values[COL.DATE - 1], TIME_ZONE, "yyyy-MM-dd")
-          : String(values[COL.DATE - 1]).trim(),
-        subcategory: values[COL.SUBCATEGORY - 1],
-        amount: parseFloat(values[COL.AMOUNT - 1]),
-        description: values[COL.DESCRIPTION - 1],
-        paymentMethod: values[COL.PAYMENT_METHOD - 1]
-      };
-      snapshot.fingerprint = fingerprintRow(
-        snapshot.date, snapshot.subcategory, snapshot.amount,
-        snapshot.description, snapshot.paymentMethod
-      );
+      const values = trackerSheet.getRange(rowNum, 1, 1, COL.BATCH_ID).getValues()[0];
+      snapshot = snapshotFromValues_(values, rowNum);
 
-      // Buttons now carry a row fingerprint: if rows shifted since the
-      // message was sent, refuse rather than act on a different expense.
-      // Old buttons without a fingerprint keep working (transition).
       if (parsedAction.fingerprint && parsedAction.fingerprint !== snapshot.fingerprint) {
         staleRow = true;
         snapshot = null;
@@ -439,6 +442,10 @@ function handleCallbackQuery(callback) {
         trackerSheet.getRange(rowNum, COL.SUBCATEGORY).setValue(parsedAction.subcategory);
         SpreadsheetApp.flush();
         snapshot.subcategory = parsedAction.subcategory;
+        snapshot.fingerprint = fingerprintRow(
+          snapshot.date, snapshot.subcategory, snapshot.amount,
+          snapshot.description, snapshot.paymentMethod
+        );
       } else if (parsedAction.action === "delete") {
         trackerSheet.deleteRow(rowNum);
         SpreadsheetApp.flush();
@@ -459,22 +466,30 @@ function handleCallbackQuery(callback) {
   }
 
   const msgText = callback.message.text || "";
-  const merchant = extractField(msgText, "Merchant");
+  const merchant = snapshot.merchant || extractField(msgText, "Merchant");
+  const category = snapshot.category || extractField(msgText, "Category");
+  const buttonRef = snapshot.transactionId || snapshot.rowNum;
 
   if (parsedAction.action === "mcc") {
-    const mccText = formatMccResults(lookupMcc(merchant || snapshot.description));
+    const results = lookupMcc(merchant || snapshot.description);
+    const mccText = formatMccResults(results);
+    const mccToPersist = chooseMccToPersist(results);
+
+    if (mccToPersist) persistMcc_(parsedAction, snapshot, mccToPersist);
+
     const updatedMsg = buildLoggedMessage(
       "<b>✅ Logged Expense!</b>", snapshot.description, snapshot.subcategory,
-      snapshot.amount, merchant, mccText, snapshot.paymentMethod
+      snapshot.amount, merchant, mccText, snapshot.paymentMethod, category
     );
     editTelegramMessage(
       chatId, messageId, updatedMsg,
-      buildKeyboard(parsedAction.rowNum, false, snapshot.fingerprint)
+      buildKeyboard(buttonRef, false, snapshot.fingerprint)
     );
   } else if (parsedAction.action === "reclass") {
     const updatedMsg = buildLoggedMessage(
       "<b>✏️ Reclassified &amp; Locked!</b>", snapshot.description, snapshot.subcategory,
-      snapshot.amount, merchant, extractField(msgText, "MCC"), snapshot.paymentMethod
+      snapshot.amount, merchant, extractField(msgText, "MCC"), snapshot.paymentMethod,
+      category
     );
     editTelegramMessage(chatId, messageId, updatedMsg);
     removeInlineKeyboard(chatId, messageId);
@@ -488,11 +503,156 @@ function handleCallbackQuery(callback) {
   }
 }
 
-// Callback data formats:
+// Row number for a transaction ID in column J, or 0 when not found.
+// Reads only the ID column; fine at personal scale.
+function findRowByTransactionId_(trackerSheet, transactionId) {
+  const lastRow = trackerSheet.getLastRow();
+
+  if (lastRow < 2 || !transactionId) return 0;
+
+  const ids = trackerSheet
+    .getRange(2, COL.TRANSACTION_ID, lastRow - 1, 1)
+    .getValues();
+
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]).trim() === transactionId) return i + 2;
+  }
+
+  return 0;
+}
+
+function snapshotFromValues_(values, rowNum) {
+  const snapshot = {
+    rowNum: rowNum,
+    date: values[COL.DATE - 1] instanceof Date
+      ? Utilities.formatDate(values[COL.DATE - 1], TIME_ZONE, "yyyy-MM-dd")
+      : String(values[COL.DATE - 1] || "").trim(),
+    subcategory: values[COL.SUBCATEGORY - 1],
+    amount: parseFloat(values[COL.AMOUNT - 1]),
+    description: values[COL.DESCRIPTION - 1],
+    paymentMethod: values[COL.PAYMENT_METHOD - 1],
+    category: String(values[COL.CATEGORY - 1] || "").trim(),
+    merchant: String(values[COL.MERCHANT - 1] || "").trim(),
+    mcc: String(values[COL.MCC - 1] || "").trim(),
+    transactionId: String(values[COL.TRANSACTION_ID - 1] || "").trim(),
+    batchId: String(values[COL.BATCH_ID - 1] || "").trim()
+  };
+  snapshot.fingerprint = fingerprintRow(
+    snapshot.date, snapshot.subcategory, snapshot.amount,
+    snapshot.description, snapshot.paymentMethod
+  );
+
+  return snapshot;
+}
+
+// First MCC from lookup results, or "" when there is nothing worth
+// persisting. Pure and unit-tested; never overwrite a stored MCC with
+// an empty lookup.
+function chooseMccToPersist(results) {
+  if (!results || !results.length) return "";
+
+  const mcc = singleLine(results[0].mcc);
+
+  return /^[0-9]{4}$/.test(mcc) ? mcc : "";
+}
+
+// Write the MCC to column I after the network lookup, re-resolving the
+// row under lock in case rows moved while the lookup was in flight.
+function persistMcc_(parsedAction, snapshot, mcc) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!trackerSheet) return;
+
+    const rowNum = snapshot.transactionId
+      ? findRowByTransactionId_(trackerSheet, snapshot.transactionId)
+      : parsedAction.rowNum;
+
+    if (!Number.isInteger(rowNum) || rowNum <= 1 || rowNum > trackerSheet.getLastRow()) {
+      return;
+    }
+
+    const values = trackerSheet.getRange(rowNum, 1, 1, COL.BATCH_ID).getValues()[0];
+    const current = snapshotFromValues_(values, rowNum);
+
+    if (current.fingerprint !== snapshot.fingerprint) return;
+
+    trackerSheet.getRange(rowNum, COL.MCC).setValue(sanitizeSheetCell(mcc));
+    SpreadsheetApp.flush();
+  } catch (err) {
+    Logger.log("MCC persist failed: " + err.toString());
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// Callback data formats. New buttons carry the transaction ID with a
+// one-letter action and bucket code, well within Telegram's 64-byte
+// callback_data limit (longest is reclass at 49 bytes):
+//   c:<uuid>:<fingerprint>            confirm
+//   d:<uuid>:<fingerprint>            delete
+//   m:<uuid>:<fingerprint>            MCC lookup
+//   r:<uuid>:<fingerprint>:<n|w|i>    reclassify bucket
+// Legacy row-number buttons already sitting in chats keep working:
 //   confirm_<row>[_<fingerprint>]        delete_<row>[_<fingerprint>]
 //   mcc_<row>[_<fingerprint>]            reclass_<row>[_<fingerprint>]_<subcategory>
+const CALLBACK_ACTIONS = { c: "confirm", d: "delete", m: "mcc", r: "reclass" };
+const CALLBACK_BUCKETS = {
+  n: "Variable Monthly Needs",
+  w: "Variable Monthly Wants",
+  i: "Variable Investments"
+};
+
+function buildCallbackData(action, ref, fingerprint, subcategory) {
+  const isTransactionId = typeof ref === "string" && ref.indexOf("-") !== -1;
+
+  if (!isTransactionId) {
+    const suffix = fingerprint ? `_${fingerprint}` : "";
+    return action === "reclass"
+      ? `reclass_${ref}${suffix}_${subcategory}`
+      : `${action}_${ref}${suffix}`;
+  }
+
+  const code = Object.keys(CALLBACK_ACTIONS)
+    .filter(key => CALLBACK_ACTIONS[key] === action)[0];
+  let data = `${code}:${ref}:${fingerprint || ""}`;
+
+  if (action === "reclass") {
+    const bucketCode = Object.keys(CALLBACK_BUCKETS)
+      .filter(key => CALLBACK_BUCKETS[key] === subcategory)[0];
+    data += `:${bucketCode}`;
+  }
+
+  return data;
+}
+
 function parseCallbackData(data) {
   const text = String(data || "");
+  const modern = text.match(
+    /^([cdmr]):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{8})(?::([nwi]))?$/i
+  );
+
+  if (modern) {
+    const action = CALLBACK_ACTIONS[modern[1]];
+    const bucketCode = modern[4] || "";
+
+    if (action === "reclass" && !bucketCode) return null;
+    if (action !== "reclass" && bucketCode) return null;
+
+    return {
+      action: action,
+      rowNum: 0,
+      transactionId: modern[2],
+      fingerprint: modern[3],
+      subcategory: bucketCode ? CALLBACK_BUCKETS[bucketCode] : ""
+    };
+  }
+
   const match = text.match(/^(confirm|delete|mcc|reclass)_(\d+)(?:_([0-9a-f]{8}))?(?:_(.+))?$/);
 
   if (!match) return null;
@@ -503,15 +663,18 @@ function parseCallbackData(data) {
   const rest = match[4] || "";
 
   if (action === "reclass") {
-    // Old format reclass_<row>_<subcategory>: subcategory lands in rest,
-    // unless it was captured as a fingerprint-looking token (it cannot be,
-    // bucket names contain spaces and capitals).
     if (!rest) return null;
-    return { action: action, rowNum: rowNum, fingerprint: fingerprint, subcategory: rest };
+    return {
+      action: action, rowNum: rowNum, transactionId: "",
+      fingerprint: fingerprint, subcategory: rest
+    };
   }
 
   if (rest) return null;
-  return { action: action, rowNum: rowNum, fingerprint: fingerprint, subcategory: "" };
+  return {
+    action: action, rowNum: rowNum, transactionId: "",
+    fingerprint: fingerprint, subcategory: ""
+  };
 }
 
 // Short stable hash of a tracker row's identity fields. Not cryptographic;
@@ -558,7 +721,7 @@ function buildExpenseParserPayload_(systemInstruction, userContent, model) {
           type: "object",
           additionalProperties: false,
           required: [
-            "subcategory", "amount", "description", "merchant",
+            "subcategory", "category", "amount", "description", "merchant",
             "payment_method", "confidence", "date", "currency"
           ],
           properties: {
@@ -570,6 +733,7 @@ function buildExpenseParserPayload_(systemInstruction, userContent, model) {
                 "Variable Monthly Wants"
               ]
             },
+            category: { type: "string", enum: VALID_CATEGORIES },
             amount: { type: ["number", "null"] },
             description: { type: "string" },
             merchant: { type: "string" },
@@ -596,11 +760,21 @@ function parseExpenseWithOpenAI(textPrompt, base64Image, mimeType) {
 
   const systemInstruction = `You are a financial bot for a user in Singapore.
 
-Extract transaction details and classify into EXACTLY ONE of these specific subcategories based on intent:
+Classify the expense on TWO independent dimensions:
 
-1. "Variable Monthly Needs" (Day-to-day essentials, food, transport, groceries)
-2. "Variable Investments" (Ad-hoc stocks, crypto, extra savings)
-3. "Variable Monthly Wants" (Shopping, gadgets, entertainment, luxury)
+1. "subcategory" is the budget bucket, based on intent:
+   - "Variable Monthly Needs" (Day-to-day essentials, food, transport, groceries)
+   - "Variable Investments" (Ad-hoc stocks, crypto, extra savings)
+   - "Variable Monthly Wants" (Shopping, gadgets, entertainment, luxury)
+2. "category" is what the money was for, exactly one of:
+   "Food & Drink", "Groceries", "Transport", "Shopping", "Entertainment",
+   "Health", "Home", "Bills & Utilities", "Travel", "Education",
+   "Gifts & Social", "Investments", "Other"
+
+The two dimensions are orthogonal: chicken rice is Needs + Food & Drink,
+a fancy tasting menu is Wants + Food & Drink, a game is Wants +
+Entertainment, an ETF buy is Investments + Investments, a bus ride is
+Needs + Transport, a concert ticket is Wants + Entertainment.
 
 Also extract the payment method.
 
@@ -620,6 +794,7 @@ Amount rules:
 Return strictly JSON with this exact schema:
 {
   "subcategory": "Variable Monthly Needs" | "Variable Investments" | "Variable Monthly Wants",
+  "category": <exactly one category from the list above>,
   "amount": <number or null>,
   "description": "<short exact description of purchase>",
   "merchant": "<store/merchant name only, without the item; empty string if none is identifiable>",
@@ -714,8 +889,8 @@ function lookupMcc(query) {
   if (!normalized) return [];
 
   // Cache by merchant for the CacheService maximum (6 hours) so repeat
-  // taps do not repeat the network call. Results are still not persisted
-  // to the sheet; that needs the structural merchant/MCC columns (H2).
+  // taps do not repeat the network call. The chosen MCC is persisted to
+  // column I by the callback handler.
   const cacheKey = "mcc_" + fingerprintRow(normalized, "", 0, "", "");
   let cache = null;
 
@@ -839,6 +1014,28 @@ function isValidSubcategory(subcategory) {
   return VALID_SUBCATEGORIES.indexOf(subcategory) !== -1;
 }
 
+function isValidCategory(category) {
+  return VALID_CATEGORIES.indexOf(category) !== -1;
+}
+
+// One tracker row in column order A-K. Pure and unit-tested so the
+// append-only schema cannot drift from the documented layout.
+function buildTrackerRow(fields) {
+  return [
+    fields.dateStr,
+    fields.subcategory,
+    fields.amount,
+    sanitizeSheetCell(fields.description),
+    "Telegram Bot",
+    sanitizeSheetCell(fields.paymentMethod),
+    sanitizeSheetCell(fields.category),
+    sanitizeSheetCell(fields.merchant),
+    "",
+    sanitizeSheetCell(fields.transactionId),
+    sanitizeSheetCell(fields.batchId || "")
+  ];
+}
+
 // Returns an amount rounded to cents, or null when unusable. Exactly 0 is
 // valid: an explicit $0/free charge should log as $0.00, not fail parsing.
 // The cap is a sanity guard against parser misreads (e.g. a phone number
@@ -890,6 +1087,13 @@ function validateParsedExpense(parsed, todayStr) {
     };
   }
 
+  if (!isValidCategory(parsed.category)) {
+    return {
+      ok: false,
+      message: "⚠️ I couldn't tell what category that belongs to. Please resend with a bit more detail."
+    };
+  }
+
   const currency = singleLine(parsed.currency).toUpperCase();
 
   if (currency && currency !== "SGD") {
@@ -920,6 +1124,7 @@ function validateParsedExpense(parsed, todayStr) {
   return {
     ok: true,
     amount: amount,
+    category: parsed.category,
     dateStr: dateStr,
     warning: Number.isFinite(confidence) && confidence < 0.85
       ? "⚠️ Low-confidence parse, please check the amount and bucket."
@@ -980,7 +1185,8 @@ function buildLoggedMessage(
   amount,
   merchant,
   mccText,
-  paymentMethod
+  paymentMethod,
+  category
 ) {
   const stats = getSubcategoryStats(subcategory);
   const safeAmount = Number.isFinite(Number(amount)) ? Number(amount) : 0;
@@ -990,6 +1196,7 @@ function buildLoggedMessage(
   const safeMerchant = singleLine(merchant);
   const safePaymentMethod = singleLine(paymentMethod);
   const safeMccText = singleLine(mccText);
+  const safeCategory = singleLine(category);
 
   return (
     `${header}\n\n` +
@@ -998,6 +1205,7 @@ function buildLoggedMessage(
     (safePaymentMethod ? `💳 <b>Payment Method:</b> ${escapeHtml(safePaymentMethod)}\n` : "") +
     (safeMccText ? `🔎 <b>MCC:</b> ${escapeHtml(safeMccText)}\n` : "") +
     `🏷️ <b>Bucket:</b> ${escapeHtml(subcategory)}\n` +
+    (safeCategory ? `🗂️ <b>Category:</b> ${escapeHtml(safeCategory)}\n` : "") +
     `💰 <b>Amount:</b> ${formatMoney(safeAmount)}\n\n` +
     `📊 <b>${escapeHtml(subcategory)} Remaining:</b> ${formatMoney(safeRemaining)}` +
     (safeRemaining < 0 ? " (over budget)" : "") + `\n` +
@@ -1173,7 +1381,7 @@ function undoLastExpense() {
     if (!sheet || sheet.getLastRow() < 2) return "⚠️ Nothing to undo.";
 
     const rowNum = sheet.getLastRow();
-    const values = sheet.getRange(rowNum, 1, 1, 6).getValues()[0];
+    const values = sheet.getRange(rowNum, 1, 1, COL.BATCH_ID).getValues()[0];
 
     if (values[COL.SOURCE - 1] !== "Telegram Bot") {
       return "⚠️ The last row wasn't logged by me, so I left it alone.";
@@ -1191,23 +1399,24 @@ function undoLastExpense() {
 // ==============================================================================
 // 8. TELEGRAM API UTILITIES
 // ==============================================================================
-function buildKeyboard(rowNumber, includeMcc, fingerprint) {
-  const suffix = fingerprint ? `_${fingerprint}` : "";
+// ref is a transaction ID for new messages; a row number still works
+// for legacy callers and produces the legacy callback format.
+function buildKeyboard(ref, includeMcc, fingerprint) {
   const keyboard = [
     [
-      { text: "➡️ Needs", callback_data: `reclass_${rowNumber}${suffix}_Variable Monthly Needs` },
-      { text: "➡️ Wants", callback_data: `reclass_${rowNumber}${suffix}_Variable Monthly Wants` },
-      { text: "➡️ Investments", callback_data: `reclass_${rowNumber}${suffix}_Variable Investments` }
+      { text: "➡️ Needs", callback_data: buildCallbackData("reclass", ref, fingerprint, "Variable Monthly Needs") },
+      { text: "➡️ Wants", callback_data: buildCallbackData("reclass", ref, fingerprint, "Variable Monthly Wants") },
+      { text: "➡️ Investments", callback_data: buildCallbackData("reclass", ref, fingerprint, "Variable Investments") }
     ],
     [
-      { text: "✅ Confirm", callback_data: `confirm_${rowNumber}${suffix}` },
-      { text: "❌ Undo", callback_data: `delete_${rowNumber}${suffix}` }
+      { text: "✅ Confirm", callback_data: buildCallbackData("confirm", ref, fingerprint) },
+      { text: "❌ Undo", callback_data: buildCallbackData("delete", ref, fingerprint) }
     ]
   ];
 
   if (includeMcc) {
     keyboard.unshift([
-      { text: "🔎 Check MCC", callback_data: `mcc_${rowNumber}${suffix}` }
+      { text: "🔎 Check MCC", callback_data: buildCallbackData("mcc", ref, fingerprint) }
     ]);
   }
 
@@ -1251,12 +1460,12 @@ function telegramApi_(method, payload) {
   }
 }
 
-function sendTelegramWithButtons(chatId, text, rowNumber, fingerprint) {
+function sendTelegramWithButtons(chatId, text, transactionId, fingerprint) {
   telegramApi_("sendMessage", {
     chat_id: chatId,
     text: text,
     parse_mode: "HTML",
-    reply_markup: { inline_keyboard: buildKeyboard(rowNumber, true, fingerprint) }
+    reply_markup: { inline_keyboard: buildKeyboard(transactionId, true, fingerprint) }
   });
 }
 
@@ -1326,6 +1535,88 @@ function setupDailyTrigger() {
     .atHour(8)
     .inTimezone(TIME_ZONE)
     .create();
+}
+
+// Which G-K headers still need setting. Existing non-blank headers are
+// never overwritten, even if they differ from the expected names.
+// Pure and unit-tested.
+function planSchemaHeaders(existingHeaders) {
+  return SCHEMA_V2_HEADERS.map((header, i) =>
+    String((existingHeaders || [])[i] || "").trim() === "" ? header : ""
+  );
+}
+
+// Full replacement column for J: existing IDs preserved, blanks filled
+// by the injected generator. Pure and unit-tested.
+function planTransactionIdBackfill(existingIds, generateId) {
+  return (existingIds || []).map(id =>
+    String(id || "").trim() === "" ? generateId() : id
+  );
+}
+
+// One-time schema v2 setup, safe to re-run: sets the G-K headers where
+// blank and backfills transaction IDs for existing rows that lack one.
+// Never overwrites existing values; category/merchant/MCC/batch stay
+// blank for historical rows. Logs counts only.
+function setupSchemaV2() {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(30000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+    if (!trackerSheet) throw new Error("Tracker tab not found: " + TRACKER_TAB);
+
+    const existingHeaders = trackerSheet
+      .getRange(1, COL.CATEGORY, 1, SCHEMA_V2_HEADERS.length)
+      .getValues()[0];
+    const plannedHeaders = planSchemaHeaders(existingHeaders);
+    let headersSet = 0;
+
+    plannedHeaders.forEach((header, i) => {
+      if (header) {
+        trackerSheet.getRange(1, COL.CATEGORY + i).setValue(header);
+        headersSet++;
+      }
+    });
+
+    const lastRow = trackerSheet.getLastRow();
+    let idsBackfilled = 0;
+    let idsExisting = 0;
+
+    if (lastRow >= 2) {
+      const existingIds = trackerSheet
+        .getRange(2, COL.TRANSACTION_ID, lastRow - 1, 1)
+        .getValues()
+        .map(row => row[0]);
+      const plannedIds = planTransactionIdBackfill(
+        existingIds,
+        () => Utilities.getUuid()
+      );
+
+      plannedIds.forEach((id, i) => {
+        if (String(existingIds[i] || "").trim() === "") idsBackfilled++;
+        else idsExisting++;
+      });
+
+      if (idsBackfilled > 0) {
+        trackerSheet
+          .getRange(2, COL.TRANSACTION_ID, plannedIds.length, 1)
+          .setValues(plannedIds.map(id => [id]));
+      }
+    }
+
+    SpreadsheetApp.flush();
+    Logger.log(
+      "setupSchemaV2: headers set " + headersSet +
+      ", transaction IDs backfilled " + idsBackfilled +
+      ", existing IDs kept " + idsExisting + "."
+    );
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
 }
 
 // One-time migration: copy the config constants above into Script

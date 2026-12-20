@@ -2,7 +2,7 @@
 
 AI Telegram budget bot for Singapore spending. Send it an expense as text
 ("Kopi $1.50 DBS Visa") or a PayNow/bank screenshot; it parses the amount,
-merchant, payment method and budget bucket with OpenAI, appends a row to a
+merchant, payment method, budget bucket and category with OpenAI, appends a row to a
 Google Sheet, and replies with the remaining budget and daily quota for that
 bucket, plus buttons to reclassify, confirm, undo, or look up the merchant's
 MCC. A daily 8am summary reports Needs/Wants/Investments remaining. Commands: `/today`, `/summary`, `/undo`, `/help`.
@@ -21,18 +21,26 @@ Audit findings and planned improvements are tracked in
    are checked before anything else happens.
 3. Text, or a downloaded photo, goes to OpenAI (`gpt-6-luna`, with
    `reasoning_effort: "none"` so extraction spends no thinking tokens)
-   which returns strict-schema JSON: `subcategory`, `amount`,
+   which returns strict-schema JSON: `subcategory`, `category`, `amount`,
    `description`, `merchant`, `payment_method`, `confidence`, `date`,
    `currency`. `gpt-4o-mini` shuts down on 14 Jan 2027; Luna is its named
    replacement.
-4. The expense is appended to the tracker tab under a script lock, and the
-   reply message carries inline buttons (reclassify / confirm / undo / MCC)
-   that act on that row via callback queries.
+4. The expense is appended to the tracker tab under a script lock with a
+   UUID transaction ID, and the reply message carries inline buttons
+   (reclassify / confirm / undo / MCC) that find the row by transaction ID
+   via callback queries. Older row-number buttons already in chats still
+   work, guarded by a row fingerprint. An MCC lookup persists the MCC to
+   the row.
 5. Budget stats come from a dashboard tab; the daily summary is a
    time-driven trigger (`sendDailySummary`).
 
 Buckets are exactly three: `Variable Monthly Needs`,
-`Variable Monthly Wants`, `Variable Investments`.
+`Variable Monthly Wants`, `Variable Investments`. Category is a second,
+independent dimension (what the money was for): `Food & Drink`,
+`Groceries`, `Transport`, `Shopping`, `Entertainment`, `Health`, `Home`,
+`Bills & Utilities`, `Travel`, `Education`, `Gifts & Social`,
+`Investments`, `Other`. Chicken rice is Needs + Food & Drink; a tasting
+menu is Wants + Food & Drink.
 
 ## Sheet layout
 
@@ -46,6 +54,15 @@ Tracker tab, one expense per row, header in row 1:
 | D | Description |
 | E | Source (`Telegram Bot`) |
 | F | Payment method |
+| G | Category (one of the thirteen categories above) |
+| H | Merchant |
+| I | MCC (filled in when an MCC lookup succeeds) |
+| J | Transaction ID (UUID, stable identity for buttons) |
+| K | Batch ID (blank for single entries; reserved for bulk logging) |
+
+Columns G-K are append-only schema v2; A-F are unchanged so dashboard
+formulas keep working. Historical rows keep blank category/merchant/MCC/
+batch; `setupSchemaV2()` (below) backfills only their transaction IDs.
 
 Dashboard tab is read positionally: column B holds the bucket name, column E
 the remaining amount for that bucket, and column F a numeric quota value
@@ -75,9 +92,12 @@ where they are, or update `getSubcategoryStats` to match.
    web app URL into `WEBAPP_URL` and redeploy.
 5. Run `setTelegramWebhook()` once from the editor to register the webhook.
 6. Run `setupDailyTrigger()` once to install the 8am summary trigger.
-7. Dates, quota math and the summary trigger are pinned to Asia/Singapore
+7. Run `setupSchemaV2()` once from the editor to set the G-K headers and
+   backfill transaction IDs for existing rows. It never overwrites
+   existing values and is safe to re-run; it logs counts only.
+8. Dates, quota math and the summary trigger are pinned to Asia/Singapore
    in code (`TIME_ZONE`); the project timezone no longer matters.
-8. Send `/start` to the bot, then a test expense, and check the sheet.
+9. Send `/start` to the bot, then a test expense, and check the sheet.
 
 ## Security notes
 
@@ -108,6 +128,11 @@ GitHub Actions, gated by the `production` environment so a human approves
 each production deploy. The workflow lives in
 `.github/workflows/deploy.yml` and supersedes the older test-only
 `ci.yml`.
+
+**Current state:** the Actions deploy job is temporarily disabled
+(`false &&` on its condition, PR #12) because the `CLASPRC_JSON` secret
+copy is not recognised by clasp. Until that secret is fixed and the job
+re-enabled, deploy locally with clasp (below).
 
 ### One-time setup
 
@@ -144,13 +169,17 @@ each production deploy. The workflow lives in
 
 ### Deploying
 
-Merge to `main` (or run the workflow manually), approve the
-`production` environment prompt, and Actions runs tests, `clasp push`,
-then updates the existing deployment. Local equivalent:
+While the Actions deploy job is disabled, deploy locally after merging:
 
 ```sh
+git checkout main && git pull
 DEPLOYMENT_ID=<id> npm run deploy
 ```
+
+Once the `CLASPRC_JSON` secret is fixed and the deploy job re-enabled,
+merging to `main` (or running the workflow manually) and approving the
+`production` environment prompt runs tests, `clasp push`, then updates
+the existing deployment.
 
 After the first CD deploy, send `/start` and a $0 test expense in
 Telegram and check the sheet. Re-run `setTelegramWebhook()` and
@@ -167,7 +196,8 @@ pushed; tests and docs stay in GitHub.
 ## Known limitations
 
 See [issue #1](https://github.com/stevahnes/kiapmoolah/issues/1) for the
-full audit. Remaining structural item: buttons still address rows by
-position (mitigated by a row fingerprint that refuses to act on a shifted
-row), and merchant/MCC are not stored in the sheet. Both need new sheet
-columns, tracked in issue #1 as H2.
+full audit and [issue #13](https://github.com/stevahnes/kiapmoolah/issues/13)
+for quality-of-life improvements. Schema v2 (columns G-K) resolves the
+audit's H2 once deployed and `setupSchemaV2()` has been run: buttons
+address rows by transaction ID, and merchant/MCC are stored. Historical
+rows have blank category/merchant/MCC unless filled in by hand.
