@@ -22,8 +22,14 @@ const context = vm.createContext({ console });
 vm.runInContext(source, context, { filename: "kiapmoolah.gs" });
 
 const {
+  buildCallbackData,
   buildExpenseParserPayload_,
   buildKeyboard,
+  buildTrackerRow,
+  chooseMccToPersist,
+  isValidCategory,
+  planSchemaHeaders,
+  planTransactionIdBackfill,
   resolveOpenAIModel_,
   buildMccUrl,
   largestPhoto,
@@ -44,6 +50,9 @@ const {
   sanitizeSheetCell,
   singleLine,
 } = context;
+
+// Top-level const declarations do not attach to the vm context object.
+const VALID_CATEGORIES = vm.runInContext("VALID_CATEGORIES", context);
 
 test("script parses and exposes its helpers", () => {
   for (const fn of [
@@ -174,14 +183,14 @@ test("buildKeyboard embeds the row number and optional MCC button", () => {
 });
 
 test("validateParsedExpense logs $0 but clarifies unknown amounts", () => {
-  const zero = validateParsedExpense({ amount: 0, subcategory: "Variable Monthly Needs" });
+  const zero = validateParsedExpense({ amount: 0, subcategory: "Variable Monthly Needs", category: "Food & Drink" });
   assert.deepEqual({ ok: zero.ok, amount: zero.amount }, { ok: true, amount: 0 });
 
-  const unknown = validateParsedExpense({ amount: null, subcategory: "Variable Monthly Needs" });
+  const unknown = validateParsedExpense({ amount: null, subcategory: "Variable Monthly Needs", category: "Food & Drink" });
   assert.equal(unknown.ok, false);
   assert.match(unknown.message, /identify an amount/);
 
-  const badBucket = validateParsedExpense({ amount: 5, subcategory: "Needs" });
+  const badBucket = validateParsedExpense({ amount: 5, subcategory: "Needs", category: "Food & Drink" });
   assert.equal(badBucket.ok, false);
   assert.match(badBucket.message, /bucket/);
 });
@@ -205,15 +214,15 @@ test("fingerprintRow is stable and changes with the expense", () => {
 test("parseCallbackData handles fingerprinted and legacy buttons", () => {
   assert.deepEqual(
     { ...parseCallbackData("delete_7_abcd1234") },
-    { action: "delete", rowNum: 7, fingerprint: "abcd1234", subcategory: "" }
+    { action: "delete", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_abcd1234_Variable Monthly Wants") },
-    { action: "reclass", rowNum: 7, fingerprint: "abcd1234", subcategory: "Variable Monthly Wants" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "abcd1234", subcategory: "Variable Monthly Wants" }
   );
   assert.deepEqual(
     { ...parseCallbackData("reclass_7_Variable Monthly Needs") },
-    { action: "reclass", rowNum: 7, fingerprint: "", subcategory: "Variable Monthly Needs" }
+    { action: "reclass", rowNum: 7, transactionId: "", fingerprint: "", subcategory: "Variable Monthly Needs" }
   );
   assert.equal(parseCallbackData("delete_7_extra"), null);
   assert.equal(parseCallbackData("nonsense"), null);
@@ -227,7 +236,7 @@ test("buildKeyboard embeds the fingerprint when given", () => {
 });
 
 test("validateParsedExpense gates currency, confidence and date", () => {
-  const base = { amount: 5, subcategory: "Variable Monthly Needs", confidence: 0.95, date: "", currency: "SGD" };
+  const base = { amount: 5, subcategory: "Variable Monthly Needs", category: "Food & Drink", confidence: 0.95, date: "", currency: "SGD" };
   assert.equal(validateParsedExpense(base, "2026-12-16").dateStr, "2026-12-16");
   assert.match(validateParsedExpense({ ...base, currency: "USD" }, "2026-12-16").message, /only log SGD/);
   assert.match(validateParsedExpense({ ...base, confidence: 0.4 }, "2026-12-16").message, /not confident/);
@@ -286,9 +295,13 @@ test("parser defaults to Luna with reasoning off and strict schema intact", () =
   assert.deepEqual(
     [...format.json_schema.schema.required],
     [
-      "subcategory", "amount", "description", "merchant",
+      "subcategory", "category", "amount", "description", "merchant",
       "payment_method", "confidence", "date", "currency",
     ]
+  );
+  assert.deepEqual(
+    [...format.json_schema.schema.properties.category.enum],
+    [...VALID_CATEGORIES]
   );
 });
 
@@ -296,4 +309,136 @@ test("OPENAI_MODEL override to a non-reasoning model omits reasoning_effort", ()
   const payload = buildExpenseParserPayload_("system", [], "some-other-model");
   assert.equal(payload.model, "some-other-model");
   assert.equal("reasoning_effort" in payload, false);
+});
+
+const TXN_ID = "123e4567-e89b-12d3-a456-426614174000";
+
+test("category enum is exactly the agreed taxonomy", () => {
+  assert.deepEqual([...VALID_CATEGORIES], [
+    "Food & Drink", "Groceries", "Transport", "Shopping", "Entertainment",
+    "Health", "Home", "Bills & Utilities", "Travel", "Education",
+    "Gifts & Social", "Investments", "Other",
+  ]);
+  assert.equal(isValidCategory("Food & Drink"), true);
+  assert.equal(isValidCategory("Food"), false);
+  assert.equal(isValidCategory(""), false);
+  assert.equal(isValidCategory(undefined), false);
+});
+
+test("validateParsedExpense rejects an invalid or missing category", () => {
+  const bad = validateParsedExpense(
+    { amount: 5, subcategory: "Variable Monthly Needs", category: "Food" },
+    "2026-12-16"
+  );
+  assert.equal(bad.ok, false);
+  assert.match(bad.message, /category/);
+
+  const missing = validateParsedExpense(
+    { amount: 5, subcategory: "Variable Monthly Needs" },
+    "2026-12-16"
+  );
+  assert.equal(missing.ok, false);
+
+  const good = validateParsedExpense(
+    { amount: 5, subcategory: "Variable Monthly Wants", category: "Food & Drink" },
+    "2026-12-16"
+  );
+  assert.equal(good.ok, true);
+  assert.equal(good.category, "Food & Drink");
+});
+
+test("buildTrackerRow writes A-K in schema order with sanitised cells", () => {
+  const row = buildTrackerRow({
+    dateStr: "2026-12-20",
+    subcategory: "Variable Monthly Needs",
+    category: "Food & Drink",
+    amount: 1.5,
+    description: "=Kopi",
+    merchant: "Toast Box",
+    paymentMethod: "DBS Visa",
+    transactionId: TXN_ID,
+    batchId: "",
+  });
+
+  assert.deepEqual([...row], [
+    "2026-12-20", "Variable Monthly Needs", 1.5, "'=Kopi", "Telegram Bot",
+    "DBS Visa", "Food & Drink", "Toast Box", "", TXN_ID, "",
+  ]);
+});
+
+test("transaction ID callbacks round-trip within the 64-byte limit", () => {
+  const cases = [
+    ["confirm", undefined, "confirm", ""],
+    ["delete", undefined, "delete", ""],
+    ["mcc", undefined, "mcc", ""],
+    ["reclass", "Variable Monthly Needs", "reclass", "Variable Monthly Needs"],
+    ["reclass", "Variable Monthly Wants", "reclass", "Variable Monthly Wants"],
+    ["reclass", "Variable Investments", "reclass", "Variable Investments"],
+  ];
+
+  for (const [action, subcategory, expectedAction, expectedBucket] of cases) {
+    const data = buildCallbackData(action, TXN_ID, "abcd1234", subcategory);
+    assert.ok(Buffer.byteLength(data, "utf8") <= 64, data);
+    assert.deepEqual(
+      { ...parseCallbackData(data) },
+      {
+        action: expectedAction,
+        rowNum: 0,
+        transactionId: TXN_ID,
+        fingerprint: "abcd1234",
+        subcategory: expectedBucket,
+      }
+    );
+  }
+
+  assert.equal(parseCallbackData(`r:${TXN_ID}:abcd1234`), null);
+  assert.equal(parseCallbackData(`c:${TXN_ID}:abcd1234:n`), null);
+  assert.equal(parseCallbackData(`x:${TXN_ID}:abcd1234`), null);
+});
+
+test("buildKeyboard uses transaction ID callbacks for new messages", () => {
+  const kb = buildKeyboard(TXN_ID, true, "abcd1234");
+  assert.equal(kb[0][0].callback_data, `m:${TXN_ID}:abcd1234`);
+  assert.equal(kb[1][0].callback_data, `r:${TXN_ID}:abcd1234:n`);
+  assert.equal(kb[2][1].callback_data, `d:${TXN_ID}:abcd1234`);
+  assert.ok(kb.flat().every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
+});
+
+test("planSchemaHeaders only fills blank G-K headers", () => {
+  assert.deepEqual(
+    [...planSchemaHeaders(["", "", "", "", ""])],
+    ["Category", "Merchant", "MCC", "Transaction ID", "Batch ID"]
+  );
+  assert.deepEqual(
+    [...planSchemaHeaders(["Category", "Merchant", "MCC", "Transaction ID", "Batch ID"])],
+    ["", "", "", "", ""]
+  );
+  assert.deepEqual(
+    [...planSchemaHeaders(["My Category", "", "  ", "", ""])],
+    ["", "Merchant", "MCC", "Transaction ID", "Batch ID"]
+  );
+  assert.deepEqual(
+    [...planSchemaHeaders([])],
+    ["Category", "Merchant", "MCC", "Transaction ID", "Batch ID"]
+  );
+});
+
+test("planTransactionIdBackfill fills blanks and preserves existing IDs", () => {
+  let n = 0;
+  const planned = planTransactionIdBackfill(
+    ["", TXN_ID, "  ", null],
+    () => `generated-${++n}`
+  );
+  assert.deepEqual([...planned], ["generated-1", TXN_ID, "generated-2", "generated-3"]);
+
+  const again = planTransactionIdBackfill(planned, () => "should-not-be-used");
+  assert.deepEqual([...again], [...planned]);
+});
+
+test("chooseMccToPersist only persists a real 4-digit MCC", () => {
+  assert.equal(chooseMccToPersist([{ mcc: "5814", name: "Toast Box" }]), "5814");
+  assert.equal(chooseMccToPersist([]), "");
+  assert.equal(chooseMccToPersist(null), "");
+  assert.equal(chooseMccToPersist([{ mcc: "" }]), "");
+  assert.equal(chooseMccToPersist([{ mcc: "No match found" }]), "");
 });
