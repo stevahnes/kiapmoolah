@@ -254,6 +254,11 @@ function handleTelegramUpdate_(data) {
       return;
     }
 
+    if (command === "budget") {
+      sendBudget_(chatId, "month", 0);
+      return;
+    }
+
     if (command === "today") {
       sendTelegramMessage(chatId, buildTodayMessage());
       return;
@@ -277,7 +282,7 @@ function handleTelegramUpdate_(data) {
     if (command && command !== "start") {
       sendTelegramMessage(
         chatId,
-        "⚠️ That command isn't supported yet. Try /help, /today, /summary, /recent or /undo."
+        "⚠️ That command isn't supported yet. Try /help, /budget, /today, /summary, /recent or /undo."
       );
       return;
     }
@@ -291,7 +296,8 @@ function handleTelegramUpdate_(data) {
         `2️⃣ <b>Bulk log:</b> one message, several lines, e.g. "Kopi 1.50, Grab 12.30" — I'll preview before writing.\n` +
         `3️⃣ <b>Snap a pic:</b> Send any PayNow or bank screenshot.\n\n` +
         `I'll do the math and let you know your daily quota. Try sending your first expense now!\n\n` +
-        `Wrong amount or category? Tap <b>Edit</b> on the logged message, or send /recent to fix an older entry.`;
+        `Wrong amount or category? Tap <b>Edit</b> on the logged message, or send /recent to fix an older entry.\n` +
+        `Send /budget for pace, projection and category breakdown.`;
 
       sendTelegramMessage(chatId, welcomeMsg);
       return;
@@ -435,7 +441,7 @@ function handleTelegramUpdate_(data) {
       if (lock.hasLock()) lock.releaseLock();
     }
 
-    const replyMsg = buildLoggedMessage(
+    let replyMsg = buildLoggedMessage(
       validation.warning
         ? "<b>✅ Logged Expense!</b>\n" + validation.warning
         : "<b>✅ Logged Expense!</b>",
@@ -448,6 +454,14 @@ function handleTelegramUpdate_(data) {
       parsed.category,
       validation.dateStr
     );
+
+    const logAlerts = collectBudgetAlerts_(alertDeltasForChange(null, {
+      date: validation.dateStr,
+      subcategory: parsed.subcategory,
+      amount: parsed.amount
+    }, todaySg()));
+
+    if (logAlerts) replyMsg += "\n\n" + logAlerts;
 
     sendTelegramWithButtons(chatId, replyMsg, transactionId, rowFingerprint);
 
@@ -475,6 +489,12 @@ function handleCallbackQuery(callback) {
 
   if (parsedAction.action.indexOf("bulk") === 0) {
     handleBulkCallback_(callback, parsedAction);
+    return;
+  }
+
+  if (parsedAction.action === "budget") {
+    answerCallbackQuery(callbackId);
+    sendBudget_(chatId, parsedAction.view, messageId);
     return;
   }
 
@@ -519,6 +539,7 @@ function handleCallbackQuery(callback) {
   // The MCC network lookup and ForceReply prompts happen after release.
   const lock = LockService.getScriptLock();
   let snapshot = null;
+  let beforeSnapshot = null;
   let staleRow = false;
   let changeNote = "";
   let adjustRejected = false;
@@ -547,6 +568,7 @@ function handleCallbackQuery(callback) {
     } else {
       const values = trackerSheet.getRange(rowNum, 1, 1, COL.BATCH_ID).getValues()[0];
       snapshot = snapshotFromValues_(values, rowNum);
+      beforeSnapshot = Object.assign({}, snapshot);
 
       if (parsedAction.fingerprint && parsedAction.fingerprint !== snapshot.fingerprint) {
         staleRow = true;
@@ -621,7 +643,8 @@ function handleCallbackQuery(callback) {
   } else if (parsedAction.action === "reclass") {
     renderExpenseMessage_(
       chatId, messageId, "<b>✏️ Reclassified &amp; Locked!</b>", snapshot,
-      undefined, extractField(msgText, "MCC")
+      undefined, extractField(msgText, "MCC"),
+      collectBudgetAlerts_(alertDeltasForChange(beforeSnapshot, snapshot, todaySg()))
     );
     removeInlineKeyboard(chatId, messageId);
   } else if (parsedAction.action === "delete") {
@@ -675,7 +698,8 @@ function handleCallbackQuery(callback) {
              parsedAction.action === "amountAdjust") {
     renderExpenseMessage_(
       chatId, messageId, "<b>✅ Updated!</b>\n" + changeNote, snapshot,
-      buildKeyboard(buttonRef, true, snapshot.fingerprint, backPage)
+      buildKeyboard(buttonRef, true, snapshot.fingerprint, backPage), "",
+      collectBudgetAlerts_(alertDeltasForChange(beforeSnapshot, snapshot, todaySg()))
     );
   }
 }
@@ -709,14 +733,14 @@ function writeSnapshotField_(trackerSheet, snapshot, field, value) {
   );
 }
 
-function renderExpenseMessage_(chatId, messageId, header, snapshot, keyboard, mccText) {
+function renderExpenseMessage_(chatId, messageId, header, snapshot, keyboard, mccText, footerText) {
   editTelegramMessage(
     chatId, messageId,
     buildLoggedMessage(
       header, snapshot.description, snapshot.subcategory, snapshot.amount,
       snapshot.merchant, mccText || snapshot.mcc, snapshot.paymentMethod,
       snapshot.category, snapshot.date
-    ),
+    ) + (footerText ? "\n\n" + footerText : ""),
     keyboard
   );
 }
@@ -755,8 +779,9 @@ function applyPromptEdit_(pending, value) {
       return { ok: false, reason: "stale" };
     }
 
+    const before = Object.assign({}, snapshot);
     writeSnapshotField_(trackerSheet, snapshot, pending.field, value);
-    return { ok: true, snapshot: snapshot, oldValue: currentValue };
+    return { ok: true, snapshot: snapshot, before: before, oldValue: currentValue };
   } finally {
     if (lock.hasLock()) lock.releaseLock();
   }
@@ -889,7 +914,8 @@ function handlePendingEditReply_(chatId, message, pending) {
     buildKeyboard(
       buttonRef, true, snapshot.fingerprint,
       pending.origin === "l" ? pending.page : undefined
-    )
+    ), "",
+    collectBudgetAlerts_(alertDeltasForChange(result.before, snapshot, todaySg()))
   );
   editTelegramMessage(chatId, pending.promptMessageId, "✅ " + changeNote);
 }
@@ -1335,10 +1361,27 @@ function confirmBulkPreview_(callback, preview) {
     }
   });
 
+  const bulkDeltas = {};
+
+  loggedEntries.forEach(entry => {
+    const deltas = alertDeltasForChange(null, {
+      date: entry.dateStr,
+      subcategory: entry.subcategory,
+      amount: entry.amount
+    }, todaySg());
+
+    Object.keys(deltas).forEach(bucket => {
+      bulkDeltas[bucket] = (bulkDeltas[bucket] || 0) + deltas[bucket];
+    });
+  });
+
+  const bulkAlerts = collectBudgetAlerts_(bulkDeltas);
+
   editTelegramMessage(
     chatId,
     messageId,
-    buildBulkSummaryMessage(loggedEntries, statsByBucket),
+    buildBulkSummaryMessage(loggedEntries, statsByBucket) +
+      (bulkAlerts ? "\n\n" + bulkAlerts : ""),
     [[{
       text: "❌ Undo batch",
       callback_data: buildUndoBatchCallbackData(
@@ -1667,13 +1710,22 @@ function emptyCallback_() {
   return {
     action: "", rowNum: 0, transactionId: "", fingerprint: "",
     subcategory: "", category: "", field: "", value: "",
-    origin: "", page: 0, previewId: "", index: -1,
+    origin: "", page: 0, previewId: "", index: -1, view: "",
     batchId: "", batchFingerprint: ""
   };
 }
 
 function parseCallbackData(data) {
   const text = String(data || "");
+  const budget = text.match(/^B:(today|week|month)$/);
+
+  if (budget) {
+    const parsed = emptyCallback_();
+    parsed.action = "budget";
+    parsed.view = budget[1];
+    return parsed;
+  }
+
   const recent = text.match(/^L:(\d+)$/);
 
   if (recent) {
@@ -2906,28 +2958,294 @@ function findDashboardColumns(data) {
   return columns;
 }
 
+// ==============================================================================
+// Budget views and alerts: pure helpers, unit-tested. Sheet and
+// Telegram work lives in getBudgetData_/collectBudgetAlerts_ below.
+//
+// The dashboard tab stores only remaining per bucket, so a bucket's
+// monthly budget is derived as remaining + this month's tracker spend
+// for that bucket. That keeps one source of truth: if the dashboard
+// formula changes, budget, pace and alerts follow it.
+// ==============================================================================
+const BUDGET_BUCKET_ORDER = [
+  "Variable Monthly Needs",
+  "Variable Monthly Wants",
+  "Variable Investments"
+];
+const BUDGET_ALERT_THRESHOLDS = [80, 90, 100];
+const BUDGET_VIEWS = ["today", "week", "month"];
+
+// Inclusive yyyy-MM-dd range for a view, from a Singapore date string.
+// Week is Monday to Sunday containing today.
+function periodRange(view, todayStr) {
+  const parts = todayStr.split("-").map(Number);
+  const base = Date.UTC(parts[0], parts[1] - 1, parts[2]);
+  const fmt = ms => new Date(ms).toISOString().slice(0, 10);
+
+  if (view === "today") return { start: todayStr, end: todayStr };
+
+  if (view === "week") {
+    const dow = new Date(base).getUTCDay(); // 0 Sunday
+    const mondayOffset = (dow + 6) % 7;
+    return {
+      start: fmt(base - mondayOffset * 86400000),
+      end: fmt(base + (6 - mondayOffset) * 86400000)
+    };
+  }
+
+  const totalDays = monthMath(todayStr).totalDays;
+  const month = todayStr.slice(0, 7);
+  return {
+    start: month + "-01",
+    end: month + "-" + String(totalDays).padStart(2, "0")
+  };
+}
+
+// Sums normalized tracker rows ({dateStr, subcategory, amount,
+// category}) inside a period. Blank category is Uncategorized, so
+// historical pre-schema rows are visible but never distort a real
+// category. Rows in unknown buckets are ignored, matching /today.
+function aggregatePeriod(rows, range) {
+  const byBucket = {};
+  const byCategory = {};
+  let total = 0;
+  let count = 0;
+
+  BUDGET_BUCKET_ORDER.forEach(name => { byBucket[name] = 0; });
+
+  (rows || []).forEach(row => {
+    if (!row || row.dateStr < range.start || row.dateStr > range.end) return;
+    if (!Object.prototype.hasOwnProperty.call(byBucket, row.subcategory)) return;
+
+    const amount = Number(row.amount) || 0;
+    const category = singleLine(row.category) || "Uncategorized";
+
+    byBucket[row.subcategory] += amount;
+    byCategory[category] = (byCategory[category] || 0) + amount;
+    total += amount;
+    count++;
+  });
+
+  const categories = Object.keys(byCategory)
+    .map(name => ({ name: name, amount: byCategory[name] }))
+    .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
+
+  return { byBucket: byBucket, categories: categories, total: total, count: count };
+}
+
+// Pace and projection for one bucket. Elapsed counts today as a day
+// partly spent, matching monthMath's daysLeft including today, so
+// elapsedDays + daysLeft = totalDays + 1. Projection is withheld on
+// day 1-2, where one kopi would project to a fortune.
+function budgetPace(budget, spent, todayStr) {
+  const math = monthMath(todayStr);
+  const day = Number(todayStr.slice(8, 10));
+  const safeBudget = Number(budget) || 0;
+  const safeSpent = Number(spent) || 0;
+  const remaining = safeBudget - safeSpent;
+
+  return {
+    budget: safeBudget,
+    spent: safeSpent,
+    remaining: remaining,
+    day: day,
+    totalDays: math.totalDays,
+    daysLeft: math.daysLeft,
+    pctUsed: safeBudget > 0 ? (safeSpent / safeBudget) * 100 : null,
+    elapsedPct: (day / math.totalDays) * 100,
+    projected: day > 2 ? (safeSpent / day) * math.totalDays : null,
+    safeDaily: remaining > 0 ? remaining / math.daysLeft : 0,
+    overBy: remaining < 0 ? -remaining : 0
+  };
+}
+
+function formatPct(pct) {
+  return pct === null || pct === undefined ? "—" : Math.round(pct) + "%";
+}
+
+function budgetCategoryLines(categories, limit) {
+  if (!categories.length) return ["No spending in this period yet."];
+
+  const top = categories.slice(0, limit || 6);
+  const rest = categories.slice(top.length);
+  const lines = top.map(c =>
+    "• " + escapeHtml(c.name) + ": <b>" + formatMoney(c.amount) + "</b>"
+  );
+
+  if (rest.length) {
+    const restTotal = rest.reduce((sum, c) => sum + c.amount, 0);
+    lines.push("• Everything else: <b>" + formatMoney(restTotal) + "</b>");
+  }
+
+  return lines;
+}
+
+// buckets: month view [{name, budget, spent, remaining}], other views
+// [{name, spent}]. Phone-readable: one block per bucket, no tables.
+function buildBudgetMessage(view, buckets, categories, todayStr, total) {
+  const range = periodRange(view, todayStr);
+  const lines = [];
+
+  if (view === "month") {
+    const math = monthMath(todayStr);
+    const monthName = RECENT_MONTHS[Number(todayStr.slice(5, 7)) - 1];
+    lines.push(
+      "<b>📊 Budget — " + monthName + " " + todayStr.slice(0, 4) + "</b>",
+      "Day " + Number(todayStr.slice(8, 10)) + " of " + math.totalDays +
+        " · " + math.daysLeft + " days left including today",
+      ""
+    );
+
+    buckets.forEach(bucket => {
+      const pace = budgetPace(bucket.budget, bucket.spent, todayStr);
+      lines.push(
+        "<b>" + escapeHtml(shortBucketName(bucket.name)) + "</b> " +
+        formatMoney(pace.spent) + " of " + formatMoney(pace.budget) +
+        " (" + formatPct(pace.pctUsed) + " used)"
+      );
+      lines.push(pace.overBy > 0
+        ? "Over by " + formatMoney(pace.overBy)
+        : "Remaining " + formatMoney(pace.remaining) +
+          " · safe " + formatMoney(pace.safeDaily) + "/day");
+      lines.push(
+        "Pace: " + formatPct(pace.pctUsed) + " used vs " +
+        formatPct(pace.elapsedPct) + " of month" +
+        (pace.projected === null
+          ? " · too early to project"
+          : " · projected " + formatMoney(pace.projected))
+      );
+      lines.push("");
+    });
+  } else {
+    const title = view === "today" ? "📊 Today" : "📊 This week";
+    lines.push(
+      "<b>" + title + "</b> (" + range.start +
+        (range.end !== range.start ? " to " + range.end : "") + ")",
+      ""
+    );
+    buckets.forEach(bucket => {
+      lines.push(
+        "• " + escapeHtml(shortBucketName(bucket.name)) + ": <b>" +
+        formatMoney(bucket.spent) + "</b>"
+      );
+    });
+    lines.push("", "Total: <b>" + formatMoney(total || 0) + "</b>", "");
+  }
+
+  lines.push("<b>By category</b>");
+  budgetCategoryLines(categories).forEach(line => lines.push(line));
+
+  return lines.join("\n").trim();
+}
+
+function buildBudgetCallbackData(view) {
+  return "B:" + view;
+}
+
+function buildBudgetKeyboard(view) {
+  const button = (label, target) => ({
+    text: (target === view ? "• " : "") + label,
+    callback_data: buildBudgetCallbackData(target)
+  });
+
+  return [[
+    button("Today", "today"),
+    button("Week", "week"),
+    button("Month", "month"),
+    { text: "🔄 Refresh", callback_data: buildBudgetCallbackData(view) }
+  ]];
+}
+
+function budgetAlertKey(month, bucket, threshold) {
+  return "budget_alert_" + month + "_" +
+    shortBucketName(bucket).toLowerCase() + "_" + threshold;
+}
+
+// Pure alert decision. bucketStates: [{name, budget, spentBefore,
+// spentAfter}]; firedKeys: array of Script Property keys already set.
+// A threshold fires when this change crosses it upward and it has not
+// fired this month. Jumping several thresholds alerts once, at the
+// highest crossed, and marks all crossed so a lower one never fires
+// later. Drops (undo/edit down) never alert and never re-arm: once
+// per threshold per bucket per month, even if spend dips and
+// re-crosses. Already above a threshold before the change does not
+// fire, so deploying mid-month does not spam.
+function decideBudgetAlerts(month, bucketStates, firedKeys) {
+  const fired = {};
+  (firedKeys || []).forEach(key => { fired[key] = true; });
+  const alerts = [];
+  const keysToMark = [];
+
+  (bucketStates || []).forEach(state => {
+    const budget = Number(state.budget) || 0;
+    const before = Number(state.spentBefore) || 0;
+    const after = Number(state.spentAfter) || 0;
+
+    if (budget <= 0 || after <= before) return;
+
+    const beforePct = (before / budget) * 100;
+    const afterPct = (after / budget) * 100;
+    const crossed = BUDGET_ALERT_THRESHOLDS.filter(
+      threshold => beforePct < threshold && afterPct >= threshold
+    );
+
+    if (!crossed.length) return;
+
+    crossed.forEach(threshold => {
+      keysToMark.push(budgetAlertKey(month, state.name, threshold));
+    });
+
+    const unfired = crossed.filter(
+      threshold => !fired[budgetAlertKey(month, state.name, threshold)]
+    );
+
+    if (unfired.length) {
+      alerts.push({
+        bucket: state.name,
+        threshold: unfired[unfired.length - 1],
+        pctUsed: afterPct,
+        remaining: budget - after
+      });
+    }
+  });
+
+  return { alerts: alerts, keysToMark: keysToMark };
+}
+
+function formatBudgetAlerts(alerts) {
+  return (alerts || []).map(alert =>
+    "⚠️ <b>Budget alert:</b> " + escapeHtml(shortBucketName(alert.bucket)) +
+    " at " + formatPct(alert.pctUsed) + " of monthly budget, " +
+    (alert.remaining < 0
+      ? "over by " + formatMoney(-alert.remaining)
+      : formatMoney(alert.remaining) + " remaining") + "."
+  ).join("\n");
+}
+
+// Net current-month spend change per bucket from replacing before
+// with after (either may be null for log/delete). Snapshots carry
+// {date, subcategory, amount}. Only positive deltas can alert.
+function alertDeltasForChange(before, after, todayStr) {
+  const month = todayStr.slice(0, 7);
+  const deltas = {};
+  const apply = (snapshot, sign) => {
+    if (!snapshot || String(snapshot.date || "").slice(0, 7) !== month) return;
+    if (!isValidSubcategory(snapshot.subcategory)) return;
+    deltas[snapshot.subcategory] =
+      (deltas[snapshot.subcategory] || 0) + sign * (Number(snapshot.amount) || 0);
+  };
+
+  apply(before, -1);
+  apply(after, 1);
+  return deltas;
+}
+
 function getSubcategoryStats(subcategory) {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
-  const dashboardSheet = ss.getSheetByName(DASHBOARD_TAB);
-
-  if (!dashboardSheet) {
-    Logger.log("Dashboard tab not found: " + DASHBOARD_TAB);
-    return { remaining: 0, quotaText: "" };
-  }
-
-  const data = dashboardSheet.getDataRange().getValues();
-  const columns = findDashboardColumns(data);
-
-  let remaining = 0;
-  let quota = "—";
-
-  for (let i = 0; i < data.length; i++) {
-    if (data[i][columns.subcategory] === subcategory) {
-      remaining = parseFloat(data[i][columns.remaining]) || 0;
-      quota = data[i][columns.quota];
-      break;
-    }
-  }
+  const dashboard = getDashboardStats_(ss);
+  const entry = dashboard[subcategory] || { remaining: 0, quota: "—" };
+  const remaining = entry.remaining;
+  const quota = entry.quota;
 
   let quotaText = "";
 
@@ -2975,6 +3293,149 @@ function getTodayTotals(ss) {
   return totals;
 }
 
+// Normalized tracker rows for period aggregation.
+function getTrackerRows_(ss) {
+  const sheet = ss.getSheetByName(TRACKER_TAB);
+
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  return sheet
+    .getRange(2, 1, sheet.getLastRow() - 1, COL.CATEGORY)
+    .getValues()
+    .map(row => ({
+      dateStr: row[COL.DATE - 1] instanceof Date
+        ? Utilities.formatDate(row[COL.DATE - 1], TIME_ZONE, "yyyy-MM-dd")
+        : String(row[COL.DATE - 1] || "").trim(),
+      subcategory: row[COL.SUBCATEGORY - 1],
+      amount: parseFloat(row[COL.AMOUNT - 1]) || 0,
+      category: row[COL.CATEGORY - 1]
+    }));
+}
+
+// Dashboard remaining/quota per bucket, one read.
+function getDashboardStats_(ss) {
+  const stats = {};
+  const dashboardSheet = ss.getSheetByName(DASHBOARD_TAB);
+
+  if (!dashboardSheet) {
+    Logger.log("Dashboard tab not found: " + DASHBOARD_TAB);
+    return stats;
+  }
+
+  const data = dashboardSheet.getDataRange().getValues();
+  const columns = findDashboardColumns(data);
+
+  data.forEach(row => {
+    if (isValidSubcategory(row[columns.subcategory])) {
+      stats[row[columns.subcategory]] = {
+        remaining: parseFloat(row[columns.remaining]) || 0,
+        quota: row[columns.quota]
+      };
+    }
+  });
+
+  return stats;
+}
+
+// Everything a /budget view needs. Month buckets carry budget
+// (dashboard remaining + month spend), spent and remaining; other
+// views carry period spend. Categories are for the viewed period.
+function getBudgetData_(view) {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const todayStr = todaySg();
+  const rows = getTrackerRows_(ss);
+  const period = aggregatePeriod(rows, periodRange(view, todayStr));
+  const month = aggregatePeriod(rows, periodRange("month", todayStr));
+  const dashboard = getDashboardStats_(ss);
+
+  const buckets = BUDGET_BUCKET_ORDER.map(name => {
+    const remaining = dashboard[name] ? dashboard[name].remaining : 0;
+    const monthSpent = month.byBucket[name] || 0;
+
+    return {
+      name: name,
+      spent: view === "month" ? monthSpent : period.byBucket[name] || 0,
+      monthSpent: monthSpent,
+      remaining: remaining,
+      budget: remaining + monthSpent
+    };
+  });
+
+  return {
+    view: view,
+    todayStr: todayStr,
+    buckets: buckets,
+    categories: period.categories,
+    total: period.total,
+    count: period.count
+  };
+}
+
+function sendBudget_(chatId, view, messageId) {
+  const data = getBudgetData_(view);
+  const text = buildBudgetMessage(
+    view, data.buckets, data.categories, data.todayStr, data.total
+  );
+  const keyboard = buildBudgetKeyboard(view);
+
+  if (messageId) {
+    editTelegramMessage(chatId, messageId, text, keyboard);
+  } else {
+    telegramApi_("sendMessage", {
+      chat_id: chatId,
+      text: text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  }
+}
+
+// Evaluates thresholds after a spend-increasing change and returns
+// alert text to append ("" when none). Fired state lives in Script
+// Properties keyed by month+bucket+threshold; old months are pruned
+// when a new alert marks. Failures never block the expense reply.
+function collectBudgetAlerts_(deltas) {
+  try {
+    const positive = Object.keys(deltas || {}).filter(
+      bucket => deltas[bucket] > 0
+    );
+
+    if (!positive.length) return "";
+
+    const data = getBudgetData_("month");
+    const month = data.todayStr.slice(0, 7);
+    const states = data.buckets
+      .filter(bucket => positive.indexOf(bucket.name) !== -1)
+      .map(bucket => ({
+        name: bucket.name,
+        budget: bucket.budget,
+        spentBefore: bucket.monthSpent - deltas[bucket.name],
+        spentAfter: bucket.monthSpent
+      }));
+
+    const props = PropertiesService.getScriptProperties();
+    const firedKeys = Object.keys(props.getProperties()).filter(
+      key => key.indexOf("budget_alert_") === 0
+    );
+    const decision = decideBudgetAlerts(month, states, firedKeys);
+
+    decision.keysToMark.forEach(key => {
+      props.setProperty(key, new Date().toISOString());
+    });
+
+    if (decision.keysToMark.length) {
+      firedKeys
+        .filter(key => key.indexOf("budget_alert_" + month + "_") !== 0)
+        .forEach(key => props.deleteProperty(key));
+    }
+
+    return formatBudgetAlerts(decision.alerts);
+  } catch (err) {
+    Logger.log("Budget alert check failed: " + err.toString());
+    return "";
+  }
+}
+
 // ==============================================================================
 // 7. COMMANDS + DAILY MORNING SUMMARY (8:00 AM)
 // ==============================================================================
@@ -2983,6 +3444,7 @@ function buildHelpMessage() {
     "<b>Kiap Moolah commands</b>\n\n" +
     "Send an expense as text (\"Kopi $1.50 DBS Visa\") or a PayNow/bank screenshot to log it.\n" +
     "Bulk: several entries in one message, one per line or comma-separated (\"Kopi 1.50, Grab 12.30 DBS Visa\"), and I'll preview before writing.\n\n" +
+    "/budget — month pace, projection and category breakdown (Today/Week/Month buttons)\n" +
     "/today — today's spending by bucket\n" +
     "/summary — remaining budget and daily quota\n" +
     "/recent or /edit — list recent expenses and tap one to edit it\n" +
@@ -3008,6 +3470,20 @@ function buildDailySummaryMessage() {
   const wantsStats = getSubcategoryStats("Variable Monthly Wants");
   const investmentsStats = getSubcategoryStats("Variable Investments");
   const daysRemaining = monthMath(todaySg()).daysLeft;
+  const budgetData = getBudgetData_("month");
+  const paceLines = budgetData.buckets
+    .filter(bucket => bucket.name !== "Variable Investments")
+    .map(bucket => {
+      const pace = budgetPace(bucket.budget, bucket.spent, budgetData.todayStr);
+      return escapeHtml(shortBucketName(bucket.name)) + " " +
+        formatPct(pace.pctUsed) + " used" +
+        (pace.projected === null
+          ? ""
+          : ", projected " + formatMoney(pace.projected));
+    });
+  const paceText = "📐 <b>Pace:</b> " + paceLines.join(" · ") +
+    " (" + formatPct(budgetPace(1, 0, budgetData.todayStr).elapsedPct) +
+    " of month)\n";
 
   return (
     `☀️ <b>Good Morning! Daily Budget Status</b>\n\n` +
@@ -3016,6 +3492,7 @@ function buildDailySummaryMessage() {
     `🛍️ <b>Wants Remaining:</b> ${formatMoney(wantsStats.remaining)}${wantsStats.remaining < 0 ? " (over budget)" : ""}\n` +
     (wantsStats.quotaText ? `${wantsStats.quotaText}\n` : "") +
     `📈 <b>Investments Remaining:</b> ${formatMoney(investmentsStats.remaining)}\n` +
+    paceText +
     `🗓️ <b>Days Left in Month:</b> ${daysRemaining}\n\n` +
     `<i>Send a PayNow screenshot or text to log expenses today!</i>`
   );
