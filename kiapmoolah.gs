@@ -44,6 +44,7 @@ const ALLOWED_CHAT_IDS = getConfig_("ALLOWED_CHAT_IDS", "YOUR_CHAT_ID")
 const DASHBOARD_TAB = getConfig_("DASHBOARD_TAB", "DASHBOARD_SHEET_NAME");
 const TRACKER_TAB = getConfig_("TRACKER_TAB", "TRACKER_SHEET_NAME");
 const TEMPLATES_TAB = getConfig_("TEMPLATES_TAB", "Templates");
+const RECURRING_TAB = getConfig_("RECURRING_TAB", "Recurring");
 
 const MCC_API_URL = getConfig_("MCC_API_URL", "YOUR_MCC_CHECKER_SERVICE_URL");
 
@@ -76,6 +77,13 @@ const TEMPLATE_MAX = 20;
 const TEMPLATE_HEADERS = [
   "Name", "Amount", "Description", "Bucket", "Category",
   "Payment Method", "Merchant", "Template ID"
+];
+const RECURRING_MAX = 20;
+const RECURRING_SNOOZE_MAX = 3;
+const RECURRING_HEADERS = [
+  "Name", "Amount", "Description", "Bucket", "Category",
+  "Payment Method", "Merchant", "Cadence", "Day", "Next Due",
+  "Last Prompted", "Last Logged", "Active", "Snoozes", "Recurring ID"
 ];
 const UPDATE_CLAIM_TTL_SECONDS = 21600; // CacheService maximum: 6 hours
 const UPDATE_PROCESSING_STALE_MS = 120000;
@@ -220,7 +228,9 @@ function handleTelegramUpdate_(data) {
       clearPendingEdit_(chatId);
       sendTelegramMessage(chatId, pendingEdit && pendingEdit.kind === "templateName"
         ? "⭐ Template save cancelled."
-        : "✏️ Edit cancelled.");
+        : pendingEdit && String(pendingEdit.kind || "").indexOf("recurring") === 0
+          ? "⏰ Recurring setup cancelled."
+          : "✏️ Edit cancelled.");
       return;
     }
 
@@ -230,7 +240,9 @@ function handleTelegramUpdate_(data) {
         chatId,
         pendingEdit && pendingEdit.kind === "templateName"
           ? "⚠️ That template prompt expired, so I didn't save anything. Tap Save template again."
-          : "⚠️ That edit prompt expired, so I didn't change anything. Tap Edit again."
+          : pendingEdit && String(pendingEdit.kind || "").indexOf("recurring") === 0
+            ? "⚠️ That recurring prompt expired, so I didn't save anything. Tap Make recurring again."
+            : "⚠️ That edit prompt expired, so I didn't change anything. Tap Edit again."
       );
       return;
     }
@@ -318,10 +330,49 @@ function handleTelegramUpdate_(data) {
       return;
     }
 
+    if (command === "recurring") {
+      const arg = singleLine(textPrompt.replace(/^\/\S+/, ""));
+      const lower = arg.toLowerCase();
+
+      if (!arg) {
+        sendRecurringList_(chatId, false, 0);
+      } else if (lower === "manage") {
+        sendRecurringList_(chatId, true, 0);
+      } else if (lower === "add") {
+        sendTelegramMessage(
+          chatId,
+          "⏰ To make an expense recurring, tap <b>Make recurring</b> on a " +
+            "logged-expense message (or an entry opened from /recent). " +
+            "You can also send <b>/recurring add &lt;template name&gt;</b> " +
+            "to start from a saved template."
+        );
+      } else if (lower.indexOf("add ") === 0) {
+        const name = singleLine(arg.slice(4));
+        const template = findTemplateByName(loadTemplates_(), name);
+
+        if (!template) {
+          sendTelegramMessage(
+            chatId,
+            "⚠️ No template called <b>" + escapeHtml(name) +
+              "</b>. Send /templates to see yours, or tap Make recurring " +
+              "on a logged expense."
+          );
+        } else {
+          promptForRecurringName_(chatId, 0, template, "o", 0, "", null);
+        }
+      } else {
+        sendTelegramMessage(
+          chatId,
+          "⚠️ Try /recurring, /recurring manage or /recurring add."
+        );
+      }
+      return;
+    }
+
     if (command && command !== "start") {
       sendTelegramMessage(
         chatId,
-        "⚠️ That command isn't supported yet. Try /help, /budget, /templates, /again, /today, /summary, /recent or /undo."
+        "⚠️ That command isn't supported yet. Try /help, /budget, /templates, /recurring, /again, /today, /summary, /recent or /undo."
       );
       return;
     }
@@ -337,7 +388,8 @@ function handleTelegramUpdate_(data) {
         `I'll do the math and let you know your daily quota. Try sending your first expense now!\n\n` +
         `Wrong amount or category? Tap <b>Edit</b> on the logged message, or send /recent to fix an older entry.\n` +
         `Send /budget for pace, projection and category breakdown.\n` +
-        `Tap <b>Save template</b> on a logged expense to reuse it from /templates, or send /again to repeat the last entry.`;
+        `Tap <b>Save template</b> on a logged expense to reuse it from /templates, or send /again to repeat the last entry.\n` +
+        `Tap <b>Make recurring</b> for weekly/monthly bills; I'll prompt you at 8am on the due date. See /recurring.`;
 
       sendTelegramMessage(chatId, welcomeMsg);
       return;
@@ -573,6 +625,11 @@ function handleCallbackQuery(callback) {
     return;
   }
 
+  if (parsedAction.action.indexOf("recurring") === 0) {
+    handleRecurringCallback_(callback, parsedAction);
+    return;
+  }
+
   if (parsedAction.action === "budget") {
     answerCallbackQuery(callbackId);
     sendBudget_(chatId, parsedAction.view, messageId);
@@ -712,6 +769,8 @@ function handleCallbackQuery(callback) {
 
   if (parsedAction.action === "saveTemplate") {
     promptForTemplateName_(chatId, messageId, snapshot, origin, page, "", null);
+  } else if (parsedAction.action === "makeRecurring") {
+    promptForRecurringName_(chatId, messageId, snapshot, origin, page, "", null);
   } else if (parsedAction.action === "repeat") {
     logCopiedExpense_(chatId, snapshot, "<b>🔁 Repeated expense!</b>");
   } else if (parsedAction.action === "mcc") {
@@ -956,6 +1015,11 @@ function promptForEdit_(chatId, messageId, snapshot, field, origin, page, errorT
 function handlePendingEditReply_(chatId, message, pending) {
   if (pending.kind === "templateName") {
     handleTemplateNameReply_(chatId, message, pending);
+    return;
+  }
+
+  if (pending.kind === "recurringName") {
+    handleRecurringNameReply_(chatId, message, pending);
     return;
   }
 
@@ -1307,6 +1371,529 @@ function repeatLastExpense_(chatId) {
       ? "<b>🔁 Repeated expense!</b>\nThat was the last row of a bulk batch, so I repeated just that entry."
       : "<b>🔁 Repeated expense!</b>"
   );
+}
+
+
+// ==============================================================================
+// Recurring prompts.
+//
+// Recurring items live in their own sheet tab (RECURRING_TAB, default
+// "Recurring"), auto-created with headers on first save, mirroring
+// templates: visible and editable in Sheets, tracker/dashboard tabs
+// untouched, no manual sheet change needed. A separate tab (rather than
+// schedule columns on Templates) keeps template rows simple and lets
+// pause/next-due state evolve without touching template semantics.
+//
+// Prompting piggybacks the existing daily 8am sendDailySummary trigger;
+// setupDailyTrigger already deletes any existing sendDailySummary
+// triggers before creating one, so re-running it never duplicates.
+// On/after the due date the daily run prompts Log it / Skip / Snooze.
+// Ignored prompts re-prompt the next day; a same-day rerun does not
+// double-prompt (Last Prompted guard). Buttons carry the item ID plus
+// the due date they were issued for, so stale buttons fail safe after
+// any transition. Log writes the entry dated the due date (the snoozed
+// date when snoozed, since snoozing moves Next Due); Skip advances
+// without logging; Snooze moves Next Due to tomorrow, capped.
+// ==============================================================================
+function getRecurringSheet_(ss, create) {
+  let sheet = ss.getSheetByName(RECURRING_TAB);
+
+  if (!sheet && create) {
+    sheet = ss.insertSheet(RECURRING_TAB);
+    sheet.getRange(1, 1, 1, RECURRING_HEADERS.length)
+      .setValues([RECURRING_HEADERS]);
+    SpreadsheetApp.flush();
+  } else if (sheet && create && !singleLine(sheet.getRange(1, 1).getValue())) {
+    sheet.getRange(1, 1, 1, RECURRING_HEADERS.length)
+      .setValues([RECURRING_HEADERS]);
+    SpreadsheetApp.flush();
+  }
+
+  return sheet;
+}
+
+function readRecurringFromSheet_(sheet) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  return sheet
+    .getRange(2, 1, sheet.getLastRow() - 1, RECURRING_HEADERS.length)
+    .getValues()
+    .map((values, index) => recurringFromRow(values, index + 2))
+    .filter(item => item.name && item.id);
+}
+
+function loadRecurring_() {
+  try {
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    return readRecurringFromSheet_(getRecurringSheet_(ss, false));
+  } catch (err) {
+    Logger.log("Recurring read failed: " + err.toString());
+    return [];
+  }
+}
+
+function sendRecurringList_(chatId, manage, messageId) {
+  const items = loadRecurring_();
+  const text = buildRecurringMessage(items, manage);
+  const keyboard = buildRecurringKeyboard(items, manage);
+
+  if (messageId) {
+    editTelegramMessage(chatId, messageId, text, keyboard);
+  } else {
+    telegramApi_("sendMessage", {
+      chat_id: chatId,
+      text: text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  }
+}
+
+// Saves (or updates, when the name already exists) one recurring item
+// under lock. Returns { ok, updated, message }.
+function saveRecurring_(item) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = getRecurringSheet_(ss, true);
+    const existing = readRecurringFromSheet_(sheet);
+    const plan = planRecurringSave(existing, item);
+
+    if (!plan.ok) return plan;
+
+    const row = buildRecurringRow(plan.item);
+
+    if (plan.action === "update") {
+      sheet.getRange(plan.rowNum, 1, 1, row.length).setValues([row]);
+    } else {
+      sheet.appendRow(row);
+    }
+
+    SpreadsheetApp.flush();
+    return { ok: true, updated: plan.action === "update", message: "" };
+  } catch (err) {
+    Logger.log("Recurring save failed: " + err.toString());
+    return { ok: false, updated: false, message: "Couldn't save that recurring item. Please try again." };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// ForceReply prompt for the recurring name, reusing pending-edit state
+// (kind "recurringName"), then cadence and day picker buttons whose
+// draft lives in the same pending state (kind "recurringDraft").
+function promptForRecurringName_(chatId, messageId, snapshot, origin, page, errorText, existingPending) {
+  const text =
+    (errorText ? "⚠️ " + errorText + "\n\n" : "") +
+    "⏰ Send a name for this recurring expense (<b>" +
+    escapeHtml(singleLine(snapshot.description)) + "</b> · " +
+    formatMoney(snapshot.amount) + "), e.g. Netflix." +
+    "\nI'll prompt you at 8am on each due date to log, skip or snooze it." +
+    "\nReply to this message. /cancel to cancel; expires in 5 minutes.";
+  const result = telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML",
+    reply_markup: {
+      force_reply: true,
+      input_field_placeholder: "Recurring name"
+    }
+  });
+
+  if (!result || !result.result || !result.result.message_id) {
+    clearPendingEdit_(chatId);
+    sendTelegramMessage(chatId, "⚠️ Couldn't start that. Tap Make recurring again.");
+    return;
+  }
+
+  savePendingEdit_(chatId, {
+    kind: "recurringName",
+    field: "recurringName",
+    origin: origin,
+    page: page,
+    messageId: messageId,
+    promptMessageId: result.result.message_id,
+    description: snapshot.description,
+    snapshot: {
+      description: snapshot.description,
+      subcategory: snapshot.subcategory,
+      amount: snapshot.amount,
+      category: snapshot.category || "",
+      paymentMethod: snapshot.paymentMethod || "",
+      merchant: snapshot.merchant || ""
+    },
+    expiresAt: existingPending
+      ? existingPending.expiresAt
+      : Date.now() + EDIT_PENDING_TTL_SECONDS * 1000
+  });
+}
+
+function handleRecurringNameReply_(chatId, message, pending) {
+  const validation = validateTemplateName(message.text || message.caption || "");
+
+  if (!validation.ok) {
+    promptForRecurringName_(
+      chatId, pending.messageId, pending.snapshot,
+      pending.origin, pending.page, validation.message, pending
+    );
+    return;
+  }
+
+  const draft = {
+    kind: "recurringDraft",
+    field: "recurringDraft",
+    origin: pending.origin,
+    page: pending.page,
+    messageId: pending.messageId,
+    name: validation.name,
+    snapshot: pending.snapshot,
+    cadence: "",
+    expiresAt: pending.expiresAt
+  };
+  const result = telegramApi_("sendMessage", {
+    chat_id: chatId,
+    text: "⏰ <b>" + escapeHtml(validation.name) + "</b> — how often?",
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: buildRecurringCadenceKeyboard() }
+  });
+
+  if (!result || !result.result || !result.result.message_id) {
+    clearPendingEdit_(chatId);
+    sendTelegramMessage(chatId, "⚠️ Couldn't start that. Tap Make recurring again.");
+    return;
+  }
+
+  draft.promptMessageId = result.result.message_id;
+  savePendingEdit_(chatId, draft);
+  editTelegramMessage(
+    chatId, pending.promptMessageId,
+    "⏰ Name set: <b>" + escapeHtml(validation.name) + "</b>."
+  );
+}
+
+function handleRecurringCallback_(callback, parsedAction) {
+  const callbackId = callback.id;
+  const chatId = callback.message.chat.id;
+  const messageId = callback.message.message_id;
+  const action = parsedAction.action;
+
+  if (action === "recurringList" || action === "recurringManage") {
+    answerCallbackQuery(callbackId);
+    sendRecurringList_(chatId, action === "recurringManage", messageId);
+    return;
+  }
+
+  if (action === "recurringDraftCadence" || action === "recurringDraftDay" ||
+      action === "recurringDraftCancel") {
+    handleRecurringDraftCallback_(callback, parsedAction);
+    return;
+  }
+
+  if (action === "recurringPause" || action === "recurringDelete") {
+    const result = updateRecurringItem_(parsedAction.recurringId, item => {
+      if (action === "recurringDelete") return "delete";
+      item.active = !item.active;
+      return item;
+    });
+    answerCallbackQuery(
+      callbackId,
+      !result.ok ? "⚠️ That recurring item is gone."
+        : action === "recurringDelete" ? "🗑️ Recurring item deleted."
+        : result.item.active ? "▶️ Resumed." : "⏸️ Paused."
+    );
+    sendRecurringList_(chatId, true, messageId);
+    return;
+  }
+
+  // Prompt actions: log / skip / snooze for one due date.
+  const promptAction = action === "recurringLog" ? "log"
+    : action === "recurringSkip" ? "skip" : "snooze";
+  const result = applyRecurringPromptAction_(
+    parsedAction.recurringId, parsedAction.dueDate, promptAction, chatId
+  );
+
+  answerCallbackQuery(callbackId, result.answer);
+
+  if (result.promptText) {
+    editTelegramMessage(chatId, messageId, result.promptText);
+    removeInlineKeyboard(chatId, messageId);
+  }
+}
+
+// Cadence/day picker taps. The draft lives in pending-edit state keyed
+// by chat; an expired or superseded draft fails safe and writes nothing.
+function handleRecurringDraftCallback_(callback, parsedAction) {
+  const callbackId = callback.id;
+  const chatId = callback.message.chat.id;
+  const messageId = callback.message.message_id;
+  const pending = loadPendingEdit_(chatId);
+  const draftValid = pending && pending.kind === "recurringDraft" &&
+    pending.expiresAt && Date.now() <= Number(pending.expiresAt) &&
+    String(pending.promptMessageId) === String(messageId);
+
+  if (parsedAction.action === "recurringDraftCancel") {
+    if (draftValid) clearPendingEdit_(chatId);
+    answerCallbackQuery(callbackId, "⏰ Recurring setup cancelled.");
+    editTelegramMessage(chatId, messageId, "⏰ Recurring setup cancelled.");
+    removeInlineKeyboard(chatId, messageId);
+    return;
+  }
+
+  if (!draftValid) {
+    answerCallbackQuery(callbackId, "⚠️ That setup expired. Tap Make recurring again.");
+    editTelegramMessage(
+      chatId, messageId,
+      "⚠️ That recurring setup expired, so I didn't save anything. Tap Make recurring again."
+    );
+    removeInlineKeyboard(chatId, messageId);
+    return;
+  }
+
+  if (parsedAction.action === "recurringDraftCadence") {
+    pending.cadence = parsedAction.cadence;
+    savePendingEdit_(chatId, pending);
+    answerCallbackQuery(callbackId);
+    editTelegramMessage(
+      chatId, messageId,
+      "⏰ <b>" + escapeHtml(pending.name) + "</b> — " +
+        (pending.cadence === "monthly"
+          ? "which day of the month? (31 clamps to month-end, e.g. 28 Feb.)"
+          : "which weekday?"),
+      buildRecurringDayKeyboard(pending.cadence)
+    );
+    return;
+  }
+
+  // Day chosen: create the item. Next due is the first occurrence
+  // strictly after today, so making today's expense recurring does not
+  // immediately re-prompt for the one just logged.
+  const today = todaySg();
+  const item = recurringFromSnapshot(
+    pending.snapshot, pending.name,
+    Utilities.getUuid().replace(/-/g, "").slice(0, 8),
+    pending.cadence, parsedAction.day, today
+  );
+  const result = saveRecurring_(item);
+  clearPendingEdit_(chatId);
+  answerCallbackQuery(callbackId, result.ok ? "⏰ Recurring saved." : "");
+
+  if (!result.ok) {
+    editTelegramMessage(chatId, messageId, "⚠️ " + escapeHtml(result.message));
+    removeInlineKeyboard(chatId, messageId);
+    return;
+  }
+
+  editTelegramMessage(
+    chatId, messageId,
+    "⏰ <b>" + escapeHtml(item.name) + "</b> " +
+      (result.updated ? "updated" : "saved") + ": " +
+      escapeHtml(recurringCadenceLabel(item)) + ", next due <b>" +
+      escapeHtml(item.nextDue) + "</b>. I'll prompt you at 8am that day. " +
+      "See /recurring."
+  );
+  removeInlineKeyboard(chatId, messageId);
+}
+
+// Pause/resume/delete under lock. mutate returns the updated item or
+// "delete". Returns { ok, item }.
+function updateRecurringItem_(recurringId, mutate) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = getRecurringSheet_(ss, false);
+    const item = readRecurringFromSheet_(sheet)
+      .filter(entry => entry.id === recurringId)[0];
+
+    if (!item) return { ok: false, item: null };
+
+    const outcome = mutate(Object.assign({}, item));
+
+    if (outcome === "delete") {
+      sheet.deleteRow(item.rowNum);
+    } else {
+      sheet.getRange(item.rowNum, 1, 1, RECURRING_HEADERS.length)
+        .setValues([buildRecurringRow(outcome)]);
+    }
+
+    SpreadsheetApp.flush();
+    return { ok: true, item: outcome === "delete" ? item : outcome };
+  } catch (err) {
+    Logger.log("Recurring update failed: " + err.toString());
+    return { ok: false, item: null };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+// Applies one prompt tap (log/skip/snooze) under lock. The button's due
+// date must still be the item's Next Due; otherwise the tap is stale
+// (already handled, snoozed, paused or deleted) and nothing is written,
+// which is what makes double taps and two-chat prompts safe. Log
+// appends the tracker row and advances Next Due in the same lock, then
+// sends the normal logged-expense confirmation with budget alerts.
+function applyRecurringPromptAction_(recurringId, dueDate, action, chatId) {
+  const today = todaySg();
+  const lock = LockService.getScriptLock();
+  let outcome = null;
+
+  try {
+    lock.waitLock(10000);
+
+    const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    const sheet = getRecurringSheet_(ss, false);
+    const item = readRecurringFromSheet_(sheet)
+      .filter(entry => entry.id === recurringId)[0];
+    const plan = planRecurringTransition(item, action, today, dueDate);
+
+    if (!plan.ok) {
+      outcome = { answer: plan.message, promptText: "" };
+    } else if (action === "log") {
+      const fields = copiedExpenseFields(item);
+      const validation = validateParsedExpense({
+        amount: fields.amount,
+        subcategory: fields.subcategory,
+        category: fields.category,
+        currency: "SGD",
+        confidence: 1,
+        date: plan.logDate
+      }, today);
+
+      if (!validation.ok) {
+        outcome = {
+          answer: "⚠️ That recurring item can't be logged as-is.",
+          promptText: ""
+        };
+      } else {
+        const trackerSheet = ss.getSheetByName(TRACKER_TAB);
+
+        if (!trackerSheet) throw new Error("Tracker tab not found: " + TRACKER_TAB);
+
+        const transactionId = Utilities.getUuid();
+        trackerSheet.appendRow(buildTrackerRow({
+          dateStr: validation.dateStr,
+          subcategory: fields.subcategory,
+          category: validation.category,
+          amount: validation.amount,
+          description: fields.description,
+          merchant: fields.merchant,
+          paymentMethod: fields.paymentMethod,
+          transactionId: transactionId,
+          batchId: ""
+        }));
+        sheet.getRange(item.rowNum, 1, 1, RECURRING_HEADERS.length)
+          .setValues([buildRecurringRow(plan.item)]);
+        SpreadsheetApp.flush();
+        outcome = {
+          answer: "✅ Logged.",
+          promptText: "✅ <b>" + escapeHtml(item.name) + "</b> logged for " +
+            escapeHtml(validation.dateStr) + ". Next due " +
+            escapeHtml(plan.item.nextDue) + ".",
+          logged: {
+            item: item,
+            fields: fields,
+            validation: validation,
+            transactionId: transactionId
+          }
+        };
+      }
+    } else {
+      sheet.getRange(item.rowNum, 1, 1, RECURRING_HEADERS.length)
+        .setValues([buildRecurringRow(plan.item)]);
+      SpreadsheetApp.flush();
+      outcome = {
+        answer: action === "skip" ? "⏭️ Skipped." : "💤 Snoozed.",
+        promptText: action === "skip"
+          ? "⏭️ <b>" + escapeHtml(item.name) + "</b> skipped. Next due " +
+            escapeHtml(plan.item.nextDue) + "."
+          : "💤 <b>" + escapeHtml(item.name) + "</b> snoozed until " +
+            escapeHtml(plan.item.nextDue) + "."
+      };
+    }
+  } catch (err) {
+    Logger.log("Recurring prompt action failed: " + err.toString());
+    outcome = { answer: "⚠️ Something went wrong. Please try again.", promptText: "" };
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+
+  if (outcome && outcome.logged) {
+    const logged = outcome.logged;
+    const fingerprint = fingerprintRow(
+      logged.validation.dateStr, logged.fields.subcategory,
+      logged.validation.amount, sanitizeSheetCell(logged.fields.description),
+      sanitizeSheetCell(logged.fields.paymentMethod)
+    );
+    let replyMsg = buildLoggedMessage(
+      "<b>⏰ Logged recurring " + escapeHtml(logged.item.name) + "!</b>",
+      logged.fields.description, logged.fields.subcategory,
+      logged.validation.amount, logged.fields.merchant, "",
+      logged.fields.paymentMethod, logged.validation.category,
+      logged.validation.dateStr
+    );
+    const alerts = collectBudgetAlerts_(alertDeltasForChange(null, {
+      date: logged.validation.dateStr,
+      subcategory: logged.fields.subcategory,
+      amount: logged.validation.amount
+    }, today));
+
+    if (alerts) replyMsg += "\n\n" + alerts;
+
+    sendTelegramWithButtons(chatId, replyMsg, logged.transactionId, fingerprint);
+  }
+
+  return outcome;
+}
+
+// Daily recurring prompts, called from sendDailySummary (the existing
+// 8am trigger) and runnable manually from the Apps Script editor to
+// smoke-test the prompt path. Due items are marked Last Prompted under
+// lock before sending, so a same-day rerun never double-prompts; an
+// ignored prompt re-prompts tomorrow. Failures never block the summary.
+function sendRecurringPrompts() {
+  try {
+    const today = todaySg();
+    const lock = LockService.getScriptLock();
+    let due = [];
+
+    try {
+      lock.waitLock(10000);
+
+      const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+      const sheet = getRecurringSheet_(ss, false);
+      due = selectDueRecurring(readRecurringFromSheet_(sheet), today);
+
+      due.forEach(item => {
+        const marked = Object.assign({}, item, { lastPrompted: today });
+        sheet.getRange(item.rowNum, 1, 1, RECURRING_HEADERS.length)
+          .setValues([buildRecurringRow(marked)]);
+      });
+
+      if (due.length) SpreadsheetApp.flush();
+    } finally {
+      if (lock.hasLock()) lock.releaseLock();
+    }
+
+    due.forEach(item => {
+      ALLOWED_CHAT_IDS.forEach(chatId => {
+        telegramApi_("sendMessage", {
+          chat_id: chatId,
+          text: buildRecurringPromptMessage(item, today),
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: buildRecurringPromptKeyboard(item) }
+        });
+      });
+    });
+
+    Logger.log("sendRecurringPrompts: prompted " + due.length + " item(s).");
+  } catch (err) {
+    Logger.log("Recurring prompts failed: " + err.toString());
+  }
 }
 
 // ==============================================================================
@@ -2019,7 +2606,8 @@ function persistMcc_(parsedAction, snapshot, mcc) {
 const CALLBACK_ACTIONS = {
   c: "confirm", d: "delete", m: "mcc", r: "reclass", e: "edit",
   f: "field", B: "setBucket", G: "setCategory", A: "amountAdjust",
-  k: "back", x: "cancelEdit", s: "saveTemplate", y: "repeat"
+  k: "back", x: "cancelEdit", s: "saveTemplate", y: "repeat",
+  q: "makeRecurring"
 };
 const CALLBACK_BUCKETS = {
   n: "Variable Monthly Needs",
@@ -2105,12 +2693,32 @@ function buildTemplateCallbackData(action, templateId) {
   return `T:${templateId}:${action === "templateUse" ? "u" : "d"}`;
 }
 
+// Recurring callbacks: R:list|manage, R:draft:m|w|x (cadence/cancel),
+// R:day:<n> (day picker), R:<id>:p|d (pause/delete), and prompt actions
+// R:<id>:l|s|z:<yyyymmdd> carrying the due date they were issued for.
+function buildRecurringCallbackData(action, recurringId, arg) {
+  if (action === "recurringList") return "R:list";
+  if (action === "recurringManage") return "R:manage";
+  if (action === "recurringDraftCadence") {
+    return "R:draft:" + (arg === "monthly" ? "m" : "w");
+  }
+  if (action === "recurringDraftCancel") return "R:draft:x";
+  if (action === "recurringDraftDay") return "R:day:" + arg;
+  if (action === "recurringPause") return `R:${recurringId}:p`;
+  if (action === "recurringDelete") return `R:${recurringId}:d`;
+
+  const code = action === "recurringLog" ? "l"
+    : action === "recurringSkip" ? "s" : "z";
+  return `R:${recurringId}:${code}:${String(arg || "").replace(/-/g, "")}`;
+}
+
 function emptyCallback_() {
   return {
     action: "", rowNum: 0, transactionId: "", fingerprint: "",
     subcategory: "", category: "", field: "", value: "",
     origin: "", page: 0, previewId: "", index: -1, view: "",
-    batchId: "", batchFingerprint: "", templateId: ""
+    batchId: "", batchFingerprint: "", templateId: "",
+    recurringId: "", cadence: "", day: -1, dueDate: ""
   };
 }
 
@@ -2139,6 +2747,66 @@ function parseCallbackData(data) {
     const parsed = emptyCallback_();
     parsed.action = templateAction[2] === "u" ? "templateUse" : "templateDelete";
     parsed.templateId = templateAction[1];
+    return parsed;
+  }
+
+  const recurringList = text.match(/^R:(list|manage)$/);
+
+  if (recurringList) {
+    const parsed = emptyCallback_();
+    parsed.action = recurringList[1] === "list"
+      ? "recurringList" : "recurringManage";
+    return parsed;
+  }
+
+  const recurringDraft = text.match(/^R:draft:([mwx])$/);
+
+  if (recurringDraft) {
+    const parsed = emptyCallback_();
+
+    if (recurringDraft[1] === "x") {
+      parsed.action = "recurringDraftCancel";
+    } else {
+      parsed.action = "recurringDraftCadence";
+      parsed.cadence = recurringDraft[1] === "m" ? "monthly" : "weekly";
+    }
+    return parsed;
+  }
+
+  const recurringDay = text.match(/^R:day:(\d{1,2})$/);
+
+  if (recurringDay) {
+    const day = parseInt(recurringDay[1], 10);
+    if (day < 0 || day > 31) return null;
+    const parsed = emptyCallback_();
+    parsed.action = "recurringDraftDay";
+    parsed.day = day;
+    return parsed;
+  }
+
+  const recurringManage = text.match(/^R:([0-9a-f]{8}):([pd])$/);
+
+  if (recurringManage) {
+    const parsed = emptyCallback_();
+    parsed.action = recurringManage[2] === "p"
+      ? "recurringPause" : "recurringDelete";
+    parsed.recurringId = recurringManage[1];
+    return parsed;
+  }
+
+  const recurringPrompt = text.match(
+    /^R:([0-9a-f]{8}):([lsz]):(\d{4})(\d{2})(\d{2})$/
+  );
+
+  if (recurringPrompt) {
+    const dueDate = recurringPrompt[3] + "-" + recurringPrompt[4] +
+      "-" + recurringPrompt[5];
+    if (!resolveExpenseDate(dueDate, "")) return null;
+    const parsed = emptyCallback_();
+    parsed.action = recurringPrompt[2] === "l" ? "recurringLog"
+      : recurringPrompt[2] === "s" ? "recurringSkip" : "recurringSnooze";
+    parsed.recurringId = recurringPrompt[1];
+    parsed.dueDate = dueDate;
     return parsed;
   }
 
@@ -2245,7 +2913,7 @@ function parseCallbackData(data) {
       if (!CALLBACK_BUCKETS[arg] || origin) return null;
       parsed.subcategory = CALLBACK_BUCKETS[arg];
     } else if (action === "edit" || action === "saveTemplate" ||
-        action === "repeat") {
+        action === "repeat" || action === "makeRecurring") {
       if (arg || !origin) return null;
     } else if (action === "field") {
       if (!EDIT_FIELD_CODES[arg] || !origin) return null;
@@ -2991,6 +3659,426 @@ function buildTemplatesKeyboard(templates, manage) {
   }
 
   return keyboard;
+}
+
+
+// ==============================================================================
+// Recurring pure helpers: schedule math, row mapping, save planning,
+// due detection and prompt transitions. All unit-tested. Dates are
+// yyyy-MM-dd strings in Asia/Singapore; weekday is 0=Sunday..6=Saturday
+// (JS getUTCDay on the date string, so no timezone drift).
+// ==============================================================================
+const WEEKDAY_NAMES = [
+  "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+];
+
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function formatDateParts(year, month, day) {
+  const pad = value => String(value).padStart(2, "0");
+  return year + "-" + pad(month) + "-" + pad(day);
+}
+
+// Monthly occurrence in one month, clamped to month-end: day 31 in
+// February is 28th (29th in a leap year), then back to 31 in March
+// because the stored day never changes.
+function monthlyDueDate(year, month, dayOfMonth) {
+  return formatDateParts(
+    year, month, Math.min(dayOfMonth, daysInMonth(year, month))
+  );
+}
+
+// First occurrence strictly after dateStr. Creation uses this against
+// today (making today's expense recurring must not re-prompt today);
+// log/skip advance uses it against the due date just handled.
+function nextDueAfter(dateStr, cadence, day) {
+  const parts = String(dateStr || "").split("-").map(Number);
+
+  if (parts.length !== 3 || parts.some(value => !Number.isFinite(value))) {
+    return "";
+  }
+
+  if (cadence === "weekly") {
+    const weekday = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]))
+      .getUTCDay();
+    let delta = (day - weekday + 7) % 7;
+    if (delta === 0) delta = 7;
+    return addDaysToDateStr(dateStr, delta);
+  }
+
+  if (cadence === "monthly") {
+    const thisMonth = monthlyDueDate(parts[0], parts[1], day);
+    if (thisMonth > dateStr) return thisMonth;
+    const nextMonth = parts[1] === 12 ? 1 : parts[1] + 1;
+    const nextYear = parts[1] === 12 ? parts[0] + 1 : parts[0];
+    return monthlyDueDate(nextYear, nextMonth, day);
+  }
+
+  return "";
+}
+
+function isValidRecurringSchedule(cadence, day) {
+  if (cadence === "monthly") {
+    return Number.isInteger(day) && day >= 1 && day <= 31;
+  }
+  if (cadence === "weekly") {
+    return Number.isInteger(day) && day >= 0 && day <= 6;
+  }
+  return false;
+}
+
+function recurringCadenceLabel(item) {
+  if (item.cadence === "weekly") {
+    return "Weekly on " + (WEEKDAY_NAMES[item.day] || "?");
+  }
+  return "Monthly on day " + item.day;
+}
+
+function recurringFromSnapshot(snapshot, name, id, cadence, day, todayStr) {
+  const base = templateFromSnapshot(snapshot, name, id);
+  return {
+    id: base.id,
+    name: base.name,
+    amount: base.amount,
+    description: base.description,
+    subcategory: base.subcategory,
+    category: base.category,
+    paymentMethod: base.paymentMethod,
+    merchant: base.merchant,
+    cadence: cadence,
+    day: day,
+    nextDue: nextDueAfter(todayStr, cadence, day),
+    lastPrompted: "",
+    lastLogged: "",
+    active: true,
+    snoozes: 0
+  };
+}
+
+function buildRecurringRow(item) {
+  return [
+    sanitizeSheetCell(item.name),
+    item.amount,
+    sanitizeSheetCell(item.description),
+    sanitizeSheetCell(item.subcategory),
+    sanitizeSheetCell(item.category),
+    sanitizeSheetCell(item.paymentMethod),
+    sanitizeSheetCell(item.merchant),
+    sanitizeSheetCell(item.cadence),
+    item.day,
+    sanitizeSheetCell(item.nextDue),
+    sanitizeSheetCell(item.lastPrompted || ""),
+    sanitizeSheetCell(item.lastLogged || ""),
+    item.active ? "TRUE" : "FALSE",
+    item.snoozes || 0,
+    sanitizeSheetCell(item.id)
+  ];
+}
+
+// Sheet date cells come back as Date objects when edited by hand;
+// normalise both shapes to yyyy-MM-dd.
+function normalizeDateCell(value) {
+  if (value && typeof value.getTime === "function" &&
+      typeof value.getFullYear === "function" && !isNaN(value.getTime())) {
+    return formatDateParts(
+      value.getFullYear(), value.getMonth() + 1, value.getDate()
+    );
+  }
+  const text = singleLine(value);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : "";
+}
+
+function recurringFromRow(values, rowNum) {
+  return {
+    rowNum: rowNum,
+    name: singleLine(values[0]),
+    amount: parseFloat(values[1]),
+    description: singleLine(values[2]),
+    subcategory: singleLine(values[3]),
+    category: singleLine(values[4]),
+    paymentMethod: singleLine(values[5]),
+    merchant: singleLine(values[6]),
+    cadence: singleLine(values[7]).toLowerCase(),
+    day: parseInt(values[8], 10),
+    nextDue: normalizeDateCell(values[9]),
+    lastPrompted: normalizeDateCell(values[10]),
+    lastLogged: normalizeDateCell(values[11]),
+    active: String(values[12]).trim().toUpperCase() !== "FALSE",
+    snoozes: parseInt(values[13], 10) || 0,
+    id: singleLine(values[14])
+  };
+}
+
+function findRecurringByName(items, name) {
+  const wanted = normalizeTemplateName(name);
+  if (!wanted) return null;
+  return (items || []).filter(
+    item => normalizeTemplateName(item.name) === wanted
+  )[0] || null;
+}
+
+// Saving an existing name updates that item in place (keeping its ID
+// and row, resetting snoozes and reactivating); a new name appends,
+// subject to the cap. Names are unique case-insensitively.
+function planRecurringSave(existing, item) {
+  if (!isValidRecurringSchedule(item.cadence, item.day) || !item.nextDue) {
+    return { ok: false, message: "That schedule doesn't look right." };
+  }
+
+  const match = findRecurringByName(existing, item.name);
+
+  if (match) {
+    return {
+      ok: true,
+      action: "update",
+      rowNum: match.rowNum,
+      item: Object.assign({}, item, { id: match.id || item.id })
+    };
+  }
+
+  if ((existing || []).length >= RECURRING_MAX) {
+    return {
+      ok: false,
+      message: "You already have " + RECURRING_MAX +
+        " recurring items. Delete one in /recurring manage first."
+    };
+  }
+
+  return { ok: true, action: "insert", rowNum: 0, item: item };
+}
+
+// Due for a prompt today: active, Next Due reached, and not already
+// prompted today (same-day reruns and manual smoke tests never
+// double-prompt; an ignored prompt re-prompts tomorrow).
+function isRecurringDue(item, todayStr) {
+  return Boolean(
+    item && item.active && item.nextDue && item.nextDue <= todayStr &&
+    item.lastPrompted !== todayStr &&
+    isValidRecurringSchedule(item.cadence, item.day)
+  );
+}
+
+function selectDueRecurring(items, todayStr) {
+  return (items || []).filter(item => isRecurringDue(item, todayStr));
+}
+
+// Date a Log tap writes: the due date (snoozing moves Next Due, so a
+// snoozed log is dated the snoozed date). A prompt ignored for over a
+// year falls back to today so validation never rejects it as stale.
+function recurringLogDate(item, todayStr) {
+  const due = item && item.nextDue ? item.nextDue : todayStr;
+  return resolveExpenseDate(due, todayStr) ? due : todayStr;
+}
+
+// One prompt transition, decided purely. The button's due date must
+// still be Next Due and the item active; anything else is stale or
+// already handled and writes nothing. Returns { ok, message, item,
+// logDate } where item is the full updated row state.
+function planRecurringTransition(item, action, todayStr, dueDate) {
+  if (!item) {
+    return { ok: false, message: "⚠️ That recurring item is gone." };
+  }
+  if (!item.active) {
+    return { ok: false, message: "⏸️ That recurring item is paused." };
+  }
+  if (!dueDate || item.nextDue !== dueDate) {
+    return { ok: false, message: "⚠️ Already handled." };
+  }
+  if (!isValidRecurringSchedule(item.cadence, item.day)) {
+    return { ok: false, message: "⚠️ That schedule doesn't look right." };
+  }
+
+  if (action === "snooze") {
+    if ((item.snoozes || 0) >= RECURRING_SNOOZE_MAX) {
+      return {
+        ok: false,
+        message: "💤 Snooze limit reached. Log it or skip this time."
+      };
+    }
+    return {
+      ok: true,
+      message: "",
+      logDate: "",
+      item: Object.assign({}, item, {
+        nextDue: addDaysToDateStr(todayStr, 1),
+        lastPrompted: todayStr,
+        snoozes: (item.snoozes || 0) + 1
+      })
+    };
+  }
+
+  if (action === "log" || action === "skip") {
+    return {
+      ok: true,
+      message: "",
+      logDate: action === "log" ? recurringLogDate(item, todayStr) : "",
+      item: Object.assign({}, item, {
+        nextDue: nextDueAfter(dueDate, item.cadence, item.day),
+        lastLogged: action === "log" ? todayStr : item.lastLogged || "",
+        snoozes: 0
+      })
+    };
+  }
+
+  return { ok: false, message: "⚠️ That button is no longer valid." };
+}
+
+function recurringLabel(item) {
+  return truncateLabel(
+    item.name + " · " + formatMoney(item.amount) + " · " +
+      recurringCadenceLabel(item) + " · next " +
+      (item.nextDue || "?") + (item.active ? "" : " · paused"),
+    60
+  );
+}
+
+function buildRecurringMessage(items, manage) {
+  if (!(items || []).length) {
+    return "<b>⏰ Recurring</b>\n\nNo recurring items yet. Log an expense, " +
+      "then tap <b>Make recurring</b> on the logged message. I'll prompt " +
+      "you at 8am on each due date to log, skip or snooze it.";
+  }
+
+  const lines = items.map(item =>
+    "• <b>" + escapeHtml(item.name) + "</b> · " +
+    formatMoney(item.amount) + " · " +
+    escapeHtml(recurringCadenceLabel(item)) + " · next due " +
+    escapeHtml(item.nextDue || "?") + (item.active ? "" : " · ⏸️ paused")
+  );
+
+  return "<b>⏰ Recurring</b>" +
+    (manage ? " — tap to pause/resume or delete." : "") +
+    "\n\n" + lines.join("\n");
+}
+
+function buildRecurringKeyboard(items, manage) {
+  const keyboard = [];
+
+  if (manage) {
+    (items || []).forEach(item => {
+      keyboard.push([
+        {
+          text: (item.active ? "⏸️ Pause " : "▶️ Resume ") +
+            truncateLabel(item.name, 24),
+          callback_data: buildRecurringCallbackData("recurringPause", item.id)
+        },
+        {
+          text: "🗑️ Delete " + truncateLabel(item.name, 24),
+          callback_data: buildRecurringCallbackData("recurringDelete", item.id)
+        }
+      ]);
+    });
+  }
+
+  if ((items || []).length) {
+    keyboard.push([manage
+      ? {
+          text: "↩️ Back to recurring",
+          callback_data: buildRecurringCallbackData("recurringList")
+        }
+      : {
+          text: "🛠️ Manage",
+          callback_data: buildRecurringCallbackData("recurringManage")
+        }]);
+  }
+
+  return keyboard;
+}
+
+function buildRecurringCadenceKeyboard() {
+  return [
+    [
+      {
+        text: "🗓️ Monthly",
+        callback_data: buildRecurringCallbackData(
+          "recurringDraftCadence", "", "monthly"
+        )
+      },
+      {
+        text: "📅 Weekly",
+        callback_data: buildRecurringCallbackData(
+          "recurringDraftCadence", "", "weekly"
+        )
+      }
+    ],
+    [{
+      text: "✖️ Cancel",
+      callback_data: buildRecurringCallbackData("recurringDraftCancel")
+    }]
+  ];
+}
+
+function buildRecurringDayKeyboard(cadence) {
+  const keyboard = [];
+
+  if (cadence === "weekly") {
+    // Monday-first picker; values are JS weekday numbers.
+    const order = [1, 2, 3, 4, 5, 6, 0];
+    for (let i = 0; i < order.length; i += 4) {
+      keyboard.push(order.slice(i, i + 4).map(day => ({
+        text: WEEKDAY_NAMES[day].slice(0, 3),
+        callback_data: buildRecurringCallbackData("recurringDraftDay", "", day)
+      })));
+    }
+  } else {
+    for (let start = 1; start <= 31; start += 7) {
+      const row = [];
+      for (let day = start; day < Math.min(start + 7, 32); day++) {
+        row.push({
+          text: String(day),
+          callback_data: buildRecurringCallbackData(
+            "recurringDraftDay", "", day
+          )
+        });
+      }
+      keyboard.push(row);
+    }
+  }
+
+  keyboard.push([{
+    text: "✖️ Cancel",
+    callback_data: buildRecurringCallbackData("recurringDraftCancel")
+  }]);
+  return keyboard;
+}
+
+function buildRecurringPromptMessage(item, todayStr) {
+  const overdue = item.nextDue && item.nextDue < todayStr
+    ? " (due " + escapeHtml(item.nextDue) + ")"
+    : "";
+  return "⏰ <b>Recurring due: " + escapeHtml(item.name) + "</b>" +
+    overdue + "\n\n" +
+    "📝 <b>Item:</b> " + escapeHtml(singleLine(item.description)) + "\n" +
+    "💰 <b>Amount:</b> " + formatMoney(item.amount) + "\n" +
+    "🏷️ <b>Bucket:</b> " + escapeHtml(item.subcategory) +
+    (item.category
+      ? "\n🗂️ <b>Category:</b> " + escapeHtml(item.category) : "") +
+    "\n\nLog it dated " + escapeHtml(recurringLogDate(item, todayStr)) + "?";
+}
+
+function buildRecurringPromptKeyboard(item) {
+  return [[
+    {
+      text: "✅ Log it",
+      callback_data: buildRecurringCallbackData(
+        "recurringLog", item.id, item.nextDue
+      )
+    },
+    {
+      text: "⏭️ Skip",
+      callback_data: buildRecurringCallbackData(
+        "recurringSkip", item.id, item.nextDue
+      )
+    },
+    {
+      text: "💤 Snooze 1 day",
+      callback_data: buildRecurringCallbackData(
+        "recurringSnooze", item.id, item.nextDue
+      )
+    }
+  ]];
 }
 
 // ==============================================================================
@@ -4052,10 +5140,11 @@ function buildHelpMessage() {
     "/templates — tap a saved template to log it (manage view deletes)\n" +
     "/t <name> — log a template by name; sending just the name works too\n" +
     "/again or /repeat — log the most recent expense again today\n" +
+    "/recurring — weekly/monthly items I'll prompt you to log at 8am on the due date (manage view pauses/deletes)\n" +
     "/undo — delete the last logged expense\n" +
     "/help — this message\n\n" +
     "You can also tap Edit on any logged-expense message to fix its amount, description, bucket, category, date, payment method or merchant, " +
-    "Save template to reuse it, or Repeat to log it again today."
+    "Save template to reuse it, Repeat to log it again today, or Make recurring for bills that come back."
   );
 }
 
@@ -4109,6 +5198,9 @@ function sendDailySummary() {
   ALLOWED_CHAT_IDS.forEach(chatId => {
     sendTelegramMessage(chatId, message);
   });
+
+  // Recurring prompts ride the same 8am trigger; no extra trigger.
+  sendRecurringPrompts();
 }
 
 // Deletes the last tracker row when it was logged by this bot.
@@ -4176,6 +5268,15 @@ function buildKeyboard(ref, includeMcc, fingerprint, backPage) {
       text: "🔁 Repeat",
       callback_data: buildEditCallbackData(
         "repeat", ref, fingerprint, "", origin, page
+      )
+    }
+  ]);
+
+  keyboard.push([
+    {
+      text: "⏰ Make recurring",
+      callback_data: buildEditCallbackData(
+        "makeRecurring", ref, fingerprint, "", origin, page
       )
     }
   ]);
