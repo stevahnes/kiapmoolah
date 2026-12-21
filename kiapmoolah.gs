@@ -4629,27 +4629,69 @@ function monthMath(todayStr) {
   return { totalDays: totalDays, daysLeft: totalDays - parts[2] + 1 };
 }
 
-// Dashboard columns: prefer recognisable headers in the first rows,
-// fall back to the documented positional layout (B bucket, E remaining,
-// F quota). Pure and unit-tested.
+// Dashboard columns: precise header mapping, positional fallback
+// (B subcategory, E remaining, F daily quota). Steve's sheet headers:
+// Category | Subcategory | Allocated Quota | Actual Spent |
+// Remaining Balance | Daily Quota Left. "Allocated Quota" IS the
+// monthly budget; "Daily Quota Left" is only the daily quota and must
+// never overwrite remaining (it contains both "quota" and "left").
+// Exact/precise headers outrank loose ones, so Category never beats
+// Subcategory regardless of order. Pure and unit-tested.
 function findDashboardColumns(data) {
-  // monthlyBudget stays -1 until an explicit header is found: there is
-  // no safe positional guess for it, and the quota column is a DAILY
-  // quota, never the monthly budget.
-  const columns = { subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1 };
+  const columns = {
+    subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1,
+    actualSpent: -1
+  };
+  const scores = {
+    subcategory: 0, remaining: 0, quota: 0, monthlyBudget: 0,
+    actualSpent: 0
+  };
+  const claim = (field, column, score) => {
+    if (score > scores[field]) {
+      scores[field] = score;
+      columns[field] = column;
+    }
+  };
 
   for (let r = 0; r < Math.min(data.length, 5); r++) {
     data[r].forEach((cell, c) => {
-      const header = String(cell || "").trim().toLowerCase();
+      const header = String(cell || "").trim().toLowerCase()
+        .replace(/\s+/g, " ");
+      if (!header) return;
 
-      if (/bucket|subcategory|category/.test(header)) columns.subcategory = c;
-      // Order matters: "Budget Remaining" is remaining, "Daily Budget"
-      // is the daily quota; only a non-daily budget/allocated header is
-      // the explicit monthly budget.
-      if (/remaining|balance|left/.test(header)) columns.remaining = c;
-      else if (/quota|daily/.test(header)) columns.quota = c;
-      else if (/monthly budget|budget|allocated|allocation/.test(header)) {
-        columns.monthlyBudget = c;
+      if (header === "subcategory") claim("subcategory", c, 100);
+      else if (header === "bucket") claim("subcategory", c, 90);
+      else if (header === "category") claim("subcategory", c, 10);
+
+      // Daily quota first: "Daily Quota Left" / "Daily Budget" are
+      // never remaining and never the monthly budget.
+      if (/^daily\b/.test(header) || header === "quota") {
+        claim("quota", c, header === "quota" ? 80 : 100);
+        return;
+      }
+      if (header === "remaining balance" || header === "remaining" ||
+          header === "budget remaining") {
+        claim("remaining", c, 100);
+      } else if (/remaining|balance/.test(header)) {
+        claim("remaining", c, 80);
+      } else if (/\bleft$/.test(header)) {
+        claim("remaining", c, 60);
+      }
+
+      if (header === "allocated quota" || header === "monthly budget") {
+        claim("monthlyBudget", c, 100);
+      } else if (header === "allocated" || header === "allocation" ||
+                 header === "budget") {
+        claim("monthlyBudget", c, 90);
+      } else if (/allocated|allocation/.test(header) &&
+                 !/remaining|daily/.test(header)) {
+        claim("monthlyBudget", c, 70);
+      }
+
+      if (header === "actual spent" || header === "spent") {
+        claim("actualSpent", c, 100);
+      } else if (/actual spent/.test(header)) {
+        claim("actualSpent", c, 80);
       }
     });
   }
@@ -4661,8 +4703,8 @@ function findDashboardColumns(data) {
 // Budget views and alerts: pure helpers, unit-tested. Sheet and
 // Telegram work lives in getBudgetData_/collectBudgetAlerts_ below.
 //
-// Preferred source: an explicit "Monthly Budget" column on the
-// dashboard. Remaining is then budget - month spend and may go
+// Preferred source: the dashboard "Allocated Quota" column
+// (monthly budget; "Monthly Budget" also accepted). Remaining is then budget - month spend and may go
 // negative, so overspend shows as over by $X at >100%.
 // Fallback (no such column): budget is derived as dashboard remaining
 // + month spend. That breaks when the dashboard remaining formula
@@ -4896,7 +4938,7 @@ function buildBudgetMessage(view, buckets, categories, todayStr, total) {
         );
         lines.push(
           "Remaining $0.00 on dashboard · over amount unknown" +
-          " (add a Monthly Budget column to Dashboard)"
+          " (check Allocated Quota on Dashboard)"
         );
         lines.push("Pace: ≥100% used" + projected);
       } else if (!pace.budgetKnown) {
@@ -4907,7 +4949,7 @@ function buildBudgetMessage(view, buckets, categories, todayStr, total) {
         );
         lines.push(
           "Fully utilized or budget not tracked — remaining $0.00" +
-          " (add a Monthly Budget column to Dashboard to confirm)"
+          " (check Allocated Quota on Dashboard to confirm)"
         );
         lines.push("Pace: n/a (budget unknown)");
       } else if (pace.budget <= 0) {
@@ -5068,7 +5110,7 @@ function getSubcategoryStats(subcategory) {
   const dashboard = getDashboardStats_(ss);
   const entry = dashboard[subcategory] ||
     { remaining: 0, quota: "—", monthlyBudget: null };
-  // With an explicit Monthly Budget, remaining is budget - month
+  // With Allocated Quota (monthly budget), remaining is budget - month
   // spend and may go negative; the dashboard remaining cell may be
   // clamped at 0 and would hide the overspend here too.
   let remaining = entry.remaining;
@@ -5146,7 +5188,7 @@ function getTrackerRows_(ss) {
 }
 
 // Dashboard remaining/quota/monthly-budget per bucket, one read.
-// monthlyBudget is null when there is no Monthly Budget column or the
+// monthlyBudget (Allocated Quota) is null when no such column or the
 // cell is blank/non-numeric; an explicit 0 stays 0.
 function getDashboardStats_(ss) {
   const stats = {};
@@ -5168,6 +5210,9 @@ function getDashboardStats_(ss) {
       stats[row[columns.subcategory]] = {
         remaining: parseFloat(row[columns.remaining]) || 0,
         quota: row[columns.quota],
+        actualSpent: columns.actualSpent >= 0
+          ? parseFloat(row[columns.actualSpent])
+          : null,
         monthlyBudget: Number.isFinite(monthlyBudget) ? monthlyBudget : null
       };
     }
@@ -5177,7 +5222,7 @@ function getDashboardStats_(ss) {
 }
 
 // Everything a /budget view needs. Month buckets carry the resolved
-// budget state (explicit Monthly Budget when present, else derived,
+// budget state (Allocated Quota when present, else derived,
 // at/over or unknown; see resolveBucketBudget), spent and remaining;
 // other views carry period spend. Categories are for the period.
 function getBudgetData_(view) {

@@ -191,11 +191,11 @@ test("monthMath computes days left in month", () => {
 test("findDashboardColumns prefers headers, falls back to positional", () => {
   assert.deepEqual(
     { ...findDashboardColumns([["Bucket", "Remaining", "Quota"]]) },
-    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: -1 }
+    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: -1, actualSpent: -1 }
   );
   assert.deepEqual(
     { ...findDashboardColumns([["x", "y"]]) },
-    { subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1 }
+    { subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1, actualSpent: -1 }
   );
 });
 
@@ -205,7 +205,7 @@ test("findDashboardColumns separates monthly budget from daily quota", () => {
     { ...findDashboardColumns([[
       "Bucket", "Remaining", "Daily Quota", "Monthly Budget",
     ]]) },
-    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: 3 }
+    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: 3, actualSpent: -1 }
   );
   assert.equal(
     findDashboardColumns([["Bucket", "Remaining", "Allocated"]]).monthlyBudget,
@@ -219,6 +219,60 @@ test("findDashboardColumns separates monthly budget from daily quota", () => {
   assert.equal(tricky.remaining, 1);
   assert.equal(tricky.quota, 2);
   assert.equal(tricky.monthlyBudget, -1);
+});
+
+test("findDashboardColumns: Steve's exact Dashboard headers", () => {
+  // Regression: "Daily Quota Left" contains quota+left and used to
+  // overwrite Remaining Balance; "Allocated Quota" was read as daily
+  // quota instead of the monthly budget. No new sheet column needed.
+  const headers = [[
+    "Category", "Subcategory", "Allocated Quota", "Actual Spent",
+    "Remaining Balance", "Daily Quota Left",
+  ]];
+  assert.deepEqual(
+    { ...findDashboardColumns(headers) },
+    {
+      subcategory: 1, monthlyBudget: 2, actualSpent: 3,
+      remaining: 4, quota: 5,
+    }
+  );
+
+  // Sheet values from Steve's 2026-12-21 screenshot.
+  const rows = [
+    ["Needs", "Variable Monthly Needs", 1000, 488.22, 511.78, 46.53],
+    ["Savings & Investments", "Variable Investments", 3000, 0, 3000, "—"],
+    ["Wants", "Variable Monthly Wants", 530.43, 826.9, -296.47, "—"],
+  ];
+  const cols = findDashboardColumns(headers);
+  const buckets = rows.map(row => {
+    const entry = {
+      remaining: row[cols.remaining],
+      monthlyBudget: row[cols.monthlyBudget],
+    };
+    const spent = row[cols.actualSpent];
+    return {
+      name: row[cols.subcategory], spent,
+      ...resolveBucketBudget(entry, spent),
+    };
+  });
+  // Order for display: Needs, Wants, Investments.
+  const ordered = [buckets[0], buckets[2], buckets[1]];
+  assert.equal(ordered[0].budget, 1000);
+  assert.equal(ordered[0].remaining, 511.78);
+  assert.equal(ordered[1].budget, 530.43);
+  assert.equal(ordered[1].remaining, -296.47);
+  assert.equal(ordered[2].budget, 3000);
+  assert.equal(ordered[2].remaining, 3000);
+
+  const msg = buildBudgetMessage(
+    "month", ordered, {}, "2026-12-21", 1315.12
+  );
+  assert.match(msg, /Needs.*\$488\.22 of \$1,000\.00 \(49% used\)/);
+  assert.match(msg, /Remaining \$511\.78/);
+  assert.match(msg, /Wants.*\$826\.90 of \$530\.43 \(156% used\)/);
+  assert.match(msg, /Over by \$296\.47/);
+  assert.match(msg, /Investments.*\$0\.00 of \$3,000\.00 \(0% used\)/);
+  assert.match(msg, /Remaining \$3,000\.00/);
 });
 
 test("resolveBucketBudget: explicit, derived, at/over, unknown", () => {
@@ -1173,7 +1227,7 @@ test("buildBudgetMessage: exceeded, exact, zero and pace labels", () => {
   assert.match(msg, /Needs<\/b> \$488\.22 of \$534\.75 \(91% used\)/);
   assert.doesNotMatch(msg, /used vs/);
 
-  // Fallback without a Monthly Budget column: clamped Wants reads
+  // Fallback without an Allocated Quota column: clamped Wants reads
   // at/over at >=100%, never exactly 100%; 0/0 Investments reads
   // fully utilized or not tracked with pace n/a, never projected $0.
   const fallback = buildBudgetMessage("month", [
