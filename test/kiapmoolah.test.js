@@ -80,6 +80,7 @@ const {
   decideBudgetAlerts,
   formatBudgetAlerts,
   periodRange,
+  resolveBucketBudget,
   buildUndoBatchCallbackData,
   bulkTotals,
   descriptionsSimilar,
@@ -190,12 +191,76 @@ test("monthMath computes days left in month", () => {
 test("findDashboardColumns prefers headers, falls back to positional", () => {
   assert.deepEqual(
     { ...findDashboardColumns([["Bucket", "Remaining", "Quota"]]) },
-    { subcategory: 0, remaining: 1, quota: 2 }
+    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: -1 }
   );
   assert.deepEqual(
     { ...findDashboardColumns([["x", "y"]]) },
-    { subcategory: 1, remaining: 4, quota: 5 }
+    { subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1 }
   );
+});
+
+test("findDashboardColumns separates monthly budget from daily quota", () => {
+  // Explicit monthly budget header is found; daily quota stays quota.
+  assert.deepEqual(
+    { ...findDashboardColumns([[
+      "Bucket", "Remaining", "Daily Quota", "Monthly Budget",
+    ]]) },
+    { subcategory: 0, remaining: 1, quota: 2, monthlyBudget: 3 }
+  );
+  assert.equal(
+    findDashboardColumns([["Bucket", "Remaining", "Allocated"]]).monthlyBudget,
+    2
+  );
+  // "Budget Remaining" is remaining, "Daily Budget" is quota: neither
+  // may be mistaken for the monthly budget.
+  const tricky = findDashboardColumns([[
+    "Bucket", "Budget Remaining", "Daily Budget",
+  ]]);
+  assert.equal(tricky.remaining, 1);
+  assert.equal(tricky.quota, 2);
+  assert.equal(tricky.monthlyBudget, -1);
+});
+
+test("resolveBucketBudget: explicit, derived, at/over, unknown", () => {
+  // Explicit budget exceeded: negative remaining, >100% downstream.
+  assert.deepEqual(
+    { ...resolveBucketBudget({ remaining: 0, monthlyBudget: 800 }, 826.9) },
+    {
+      budget: 800, remaining: -26.9, budgetKnown: true,
+      budgetSource: "explicit", atOrOver: false,
+    }
+  );
+  // Explicit budget exactly used (fully utilized).
+  const exact = resolveBucketBudget({ remaining: 0, monthlyBudget: 500 }, 500);
+  assert.equal(exact.budget, 500);
+  assert.equal(exact.remaining, 0);
+  assert.equal(exact.budgetKnown, true);
+  // Explicit zero allocation is known, not unknown.
+  const zeroAlloc = resolveBucketBudget(
+    { remaining: 0, monthlyBudget: 0 }, 0
+  );
+  assert.equal(zeroAlloc.budget, 0);
+  assert.equal(zeroAlloc.budgetKnown, true);
+  // Derived from a positive remaining: exact as before.
+  assert.deepEqual(
+    { ...resolveBucketBudget({ remaining: 46.53, monthlyBudget: null }, 488.22) },
+    {
+      budget: 534.75, remaining: 46.53, budgetKnown: true,
+      budgetSource: "derived", atOrOver: false,
+    }
+  );
+  // Clamped remaining with spend: at/over, budget at most spent.
+  const over = resolveBucketBudget({ remaining: 0, monthlyBudget: null }, 826.9);
+  assert.equal(over.atOrOver, true);
+  assert.equal(over.budgetKnown, false);
+  assert.equal(over.budget, 826.9);
+  // 0/0 with no explicit budget: unknown, never "unused".
+  const unknown = resolveBucketBudget(
+    { remaining: 0, monthlyBudget: null }, 0
+  );
+  assert.equal(unknown.budget, null);
+  assert.equal(unknown.budgetKnown, false);
+  assert.equal(unknown.budgetSource, "unknown");
 });
 
 test("singleLine collapses whitespace and newlines", () => {
@@ -1087,6 +1152,49 @@ test("buildBudgetMessage renders month pace and period views", () => {
   ], [{ name: "Transport", amount: 12 }], "2026-12-21", 42);
   assert.match(week, /This week/);
   assert.match(week, /Total: <b>\$42\.00<\/b>/);
+});
+
+test("buildBudgetMessage: exceeded, exact, zero and pace labels", () => {
+  const bucket = (name, entry, spent) => ({
+    name, spent, ...resolveBucketBudget(entry, spent),
+  });
+  const msg = buildBudgetMessage("month", [
+    // Wants exceeded its explicit budget.
+    bucket("Variable Monthly Wants", { remaining: 0, monthlyBudget: 800 }, 826.9),
+    // Investments exactly used its explicit budget.
+    bucket("Variable Investments", { remaining: 0, monthlyBudget: 500 }, 500),
+    // Needs derived as before.
+    bucket("Variable Monthly Needs", { remaining: 46.53, monthlyBudget: null }, 488.22),
+  ], [], "2026-12-21", 1815.12);
+  assert.match(msg, /Month elapsed: 68%/);
+  assert.match(msg, /Wants<\/b> \$826\.90 of \$800\.00 \(103% used\)/);
+  assert.match(msg, /Over by \$26\.90/);
+  assert.match(msg, /Investments<\/b> \$500\.00 of \$500\.00 \(100% used — fully utilized\)/);
+  assert.match(msg, /Needs<\/b> \$488\.22 of \$534\.75 \(91% used\)/);
+  assert.doesNotMatch(msg, /used vs/);
+
+  // Fallback without a Monthly Budget column: clamped Wants reads
+  // at/over at >=100%, never exactly 100%; 0/0 Investments reads
+  // fully utilized or not tracked with pace n/a, never projected $0.
+  const fallback = buildBudgetMessage("month", [
+    bucket("Variable Monthly Wants", { remaining: 0, monthlyBudget: null }, 826.9),
+    bucket("Variable Investments", { remaining: 0, monthlyBudget: null }, 0),
+  ], [], "2026-12-21", 826.9);
+  assert.match(fallback, /Wants<\/b> \$826\.90 spent · at\/over budget \(≥100% used/);
+  assert.match(fallback, /over amount unknown/);
+  assert.match(fallback, /Pace: ≥100% used · projected \$/);
+  assert.doesNotMatch(fallback, /\(100% used\)/);
+  assert.match(fallback, /Fully utilized or budget not tracked — remaining \$0\.00/);
+  assert.match(fallback, /Pace: n\/a \(budget unknown\)/);
+  assert.doesNotMatch(fallback, /— used/);
+  assert.doesNotMatch(fallback, /projected \$0\.00/);
+
+  // Explicit zero allocation: known zero, pace n/a.
+  const zeroAlloc = buildBudgetMessage("month", [
+    bucket("Variable Investments", { remaining: 0, monthlyBudget: 0 }, 0),
+  ], [], "2026-12-21", 0);
+  assert.match(zeroAlloc, /\$0\.00 of \$0\.00 budget \(no allocation\)/);
+  assert.match(zeroAlloc, /Pace: n\/a \(no allocation\)/);
 });
 
 test("budget keyboard callbacks parse strictly within 64 bytes", () => {

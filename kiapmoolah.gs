@@ -4633,15 +4633,24 @@ function monthMath(todayStr) {
 // fall back to the documented positional layout (B bucket, E remaining,
 // F quota). Pure and unit-tested.
 function findDashboardColumns(data) {
-  const columns = { subcategory: 1, remaining: 4, quota: 5 };
+  // monthlyBudget stays -1 until an explicit header is found: there is
+  // no safe positional guess for it, and the quota column is a DAILY
+  // quota, never the monthly budget.
+  const columns = { subcategory: 1, remaining: 4, quota: 5, monthlyBudget: -1 };
 
   for (let r = 0; r < Math.min(data.length, 5); r++) {
     data[r].forEach((cell, c) => {
       const header = String(cell || "").trim().toLowerCase();
 
       if (/bucket|subcategory|category/.test(header)) columns.subcategory = c;
+      // Order matters: "Budget Remaining" is remaining, "Daily Budget"
+      // is the daily quota; only a non-daily budget/allocated header is
+      // the explicit monthly budget.
       if (/remaining|balance|left/.test(header)) columns.remaining = c;
-      if (/quota|budget|allocated/.test(header)) columns.quota = c;
+      else if (/quota|daily/.test(header)) columns.quota = c;
+      else if (/monthly budget|budget|allocated|allocation/.test(header)) {
+        columns.monthlyBudget = c;
+      }
     });
   }
 
@@ -4652,10 +4661,14 @@ function findDashboardColumns(data) {
 // Budget views and alerts: pure helpers, unit-tested. Sheet and
 // Telegram work lives in getBudgetData_/collectBudgetAlerts_ below.
 //
-// The dashboard tab stores only remaining per bucket, so a bucket's
-// monthly budget is derived as remaining + this month's tracker spend
-// for that bucket. That keeps one source of truth: if the dashboard
-// formula changes, budget, pace and alerts follow it.
+// Preferred source: an explicit "Monthly Budget" column on the
+// dashboard. Remaining is then budget - month spend and may go
+// negative, so overspend shows as over by $X at >100%.
+// Fallback (no such column): budget is derived as dashboard remaining
+// + month spend. That breaks when the dashboard remaining formula
+// clamps at 0: an overspent bucket collapses to spent == budget at
+// exactly 100%, and a fully-used bucket with no tracker spend reads
+// 0/0. resolveBucketBudget labels those cases honestly instead.
 // ==============================================================================
 const BUDGET_BUCKET_ORDER = [
   "Variable Monthly Needs",
@@ -4664,6 +4677,69 @@ const BUDGET_BUCKET_ORDER = [
 ];
 const BUDGET_ALERT_THRESHOLDS = [80, 90, 100];
 const BUDGET_VIEWS = ["today", "week", "month"];
+
+// Resolves one bucket's budget state. entry: dashboard row
+// {remaining, monthlyBudget} (monthlyBudget null when the column or
+// cell is absent; an explicit 0 is a real zero allocation).
+// Returns {budget, remaining, budgetKnown, budgetSource, atOrOver}:
+// - explicit: budget from the sheet, remaining may be negative.
+// - derived: remaining > 0 (or negative, unclamped), budget =
+//   remaining + spent, exact.
+// - atOrOver: remaining == 0 with spend > 0 and no explicit budget:
+//   the bucket is at or over budget, budget is at most spent, and the
+//   over amount is unknown. budget is reported as spent (the ceiling)
+//   with atOrOver set so display shows >=100%, never exactly 100%.
+// - unknown: remaining == 0 and spent == 0 with no explicit budget:
+//   fully utilized (spend outside the tracker) or not tracked; the
+//   two cannot be told apart, so budget is null, never "unused".
+function resolveBucketBudget(entry, monthSpent) {
+  const spent = Number(monthSpent) || 0;
+  const dashboardRemaining = entry ? Number(entry.remaining) || 0 : 0;
+  const explicit = entry && entry.monthlyBudget !== null &&
+    entry.monthlyBudget !== undefined && entry.monthlyBudget !== ""
+    ? Number(entry.monthlyBudget)
+    : NaN;
+
+  const cents = value => Math.round(value * 100) / 100;
+
+  if (Number.isFinite(explicit)) {
+    return {
+      budget: cents(explicit),
+      remaining: cents(explicit - spent),
+      budgetKnown: true,
+      budgetSource: "explicit",
+      atOrOver: false
+    };
+  }
+
+  if (dashboardRemaining !== 0) {
+    return {
+      budget: cents(dashboardRemaining + spent),
+      remaining: cents(dashboardRemaining),
+      budgetKnown: true,
+      budgetSource: "derived",
+      atOrOver: false
+    };
+  }
+
+  if (spent > 0) {
+    return {
+      budget: spent,
+      remaining: 0,
+      budgetKnown: false,
+      budgetSource: "at-or-over",
+      atOrOver: true
+    };
+  }
+
+  return {
+    budget: null,
+    remaining: 0,
+    budgetKnown: false,
+    budgetSource: "unknown",
+    atOrOver: false
+  };
+}
 
 // Inclusive yyyy-MM-dd range for a view, from a Singapore date string.
 // Week is Monday to Sunday containing today.
@@ -4727,23 +4803,38 @@ function aggregatePeriod(rows, range) {
 // partly spent, matching monthMath's daysLeft including today, so
 // elapsedDays + daysLeft = totalDays + 1. Projection is withheld on
 // day 1-2, where one kopi would project to a fortune.
-function budgetPace(budget, spent, todayStr) {
+// options: {budgetKnown, atOrOver} from resolveBucketBudget. Unknown
+// budget suppresses percent and projection (n/a, never projected $0);
+// atOrOver pins percent at the 100% floor with pctIsFloor set.
+function budgetPace(budget, spent, todayStr, options) {
   const math = monthMath(todayStr);
   const day = Number(todayStr.slice(8, 10));
-  const safeBudget = Number(budget) || 0;
+  const opts = options || {};
+  const budgetKnown = opts.budgetKnown !== false && budget !== null &&
+    budget !== undefined;
+  const safeBudget = budgetKnown ? Number(budget) || 0 : null;
   const safeSpent = Number(spent) || 0;
-  const remaining = safeBudget - safeSpent;
+  const remaining = safeBudget === null ? 0 : safeBudget - safeSpent;
 
   return {
     budget: safeBudget,
+    budgetKnown: budgetKnown,
+    atOrOver: !!opts.atOrOver,
     spent: safeSpent,
     remaining: remaining,
     day: day,
     totalDays: math.totalDays,
     daysLeft: math.daysLeft,
-    pctUsed: safeBudget > 0 ? (safeSpent / safeBudget) * 100 : null,
+    pctUsed: opts.atOrOver
+      ? 100
+      : safeBudget > 0 ? (safeSpent / safeBudget) * 100 : null,
+    pctIsFloor: !!opts.atOrOver,
     elapsedPct: (day / math.totalDays) * 100,
-    projected: day > 2 ? (safeSpent / day) * math.totalDays : null,
+    projected: budgetKnown && safeBudget > 0 && day > 2
+      ? (safeSpent / day) * math.totalDays
+      : opts.atOrOver && day > 2
+        ? (safeSpent / day) * math.totalDays
+        : null,
     safeDaily: remaining > 0 ? remaining / math.daysLeft : 0,
     overBy: remaining < 0 ? -remaining : 0
   };
@@ -4770,8 +4861,10 @@ function budgetCategoryLines(categories, limit) {
   return lines;
 }
 
-// buckets: month view [{name, budget, spent, remaining}], other views
-// [{name, spent}]. Phone-readable: one block per bucket, no tables.
+// buckets: month view [{name, budget, spent, remaining, budgetKnown,
+// budgetSource, atOrOver}], other views [{name, spent}].
+// Phone-readable: one block per bucket, no tables. Month elapsed is
+// labelled once in the header, separate from each bucket's used %.
 function buildBudgetMessage(view, buckets, categories, todayStr, total) {
   const range = periodRange(view, todayStr);
   const lines = [];
@@ -4779,31 +4872,71 @@ function buildBudgetMessage(view, buckets, categories, todayStr, total) {
   if (view === "month") {
     const math = monthMath(todayStr);
     const monthName = RECENT_MONTHS[Number(todayStr.slice(5, 7)) - 1];
+    const elapsedPct = (Number(todayStr.slice(8, 10)) / math.totalDays) * 100;
     lines.push(
       "<b>📊 Budget — " + monthName + " " + todayStr.slice(0, 4) + "</b>",
       "Day " + Number(todayStr.slice(8, 10)) + " of " + math.totalDays +
-        " · " + math.daysLeft + " days left including today",
+        " · " + math.daysLeft + " days left including today" +
+        " · Month elapsed: " + formatPct(elapsedPct),
       ""
     );
 
     buckets.forEach(bucket => {
-      const pace = budgetPace(bucket.budget, bucket.spent, todayStr);
-      lines.push(
-        "<b>" + escapeHtml(shortBucketName(bucket.name)) + "</b> " +
-        formatMoney(pace.spent) + " of " + formatMoney(pace.budget) +
-        " (" + formatPct(pace.pctUsed) + " used)"
-      );
-      lines.push(pace.overBy > 0
-        ? "Over by " + formatMoney(pace.overBy)
-        : "Remaining " + formatMoney(pace.remaining) +
-          " · safe " + formatMoney(pace.safeDaily) + "/day");
-      lines.push(
-        "Pace: " + formatPct(pace.pctUsed) + " used vs " +
-        formatPct(pace.elapsedPct) + " of month" +
-        (pace.projected === null
-          ? " · too early to project"
-          : " · projected " + formatMoney(pace.projected))
-      );
+      const pace = budgetPace(bucket.budget, bucket.spent, todayStr, bucket);
+      const name = "<b>" + escapeHtml(shortBucketName(bucket.name)) + "</b> ";
+      const projected = pace.projected === null
+        ? ""
+        : " · projected " + formatMoney(pace.projected);
+
+      if (bucket.atOrOver) {
+        // Dashboard remaining clamped at 0: at/over, never exactly 100%.
+        lines.push(
+          name + formatMoney(pace.spent) + " spent · at/over budget" +
+          " (≥100% used; budget at most " + formatMoney(pace.spent) + ")"
+        );
+        lines.push(
+          "Remaining $0.00 on dashboard · over amount unknown" +
+          " (add a Monthly Budget column to Dashboard)"
+        );
+        lines.push("Pace: ≥100% used" + projected);
+      } else if (!pace.budgetKnown) {
+        // 0 remaining, 0 tracker spend, no explicit budget: fully
+        // utilized or not tracked; never claim unused, pace is n/a.
+        lines.push(
+          name + formatMoney(pace.spent) + " spent · remaining $0.00"
+        );
+        lines.push(
+          "Fully utilized or budget not tracked — remaining $0.00" +
+          " (add a Monthly Budget column to Dashboard to confirm)"
+        );
+        lines.push("Pace: n/a (budget unknown)");
+      } else if (pace.budget <= 0) {
+        lines.push(
+          name + formatMoney(pace.spent) + " of " +
+          formatMoney(pace.budget) + " budget (no allocation)"
+        );
+        lines.push(pace.overBy > 0
+          ? "Over by " + formatMoney(pace.overBy)
+          : "Remaining " + formatMoney(pace.remaining));
+        lines.push("Pace: n/a (no allocation)");
+      } else {
+        const fullyUsed = pace.remaining === 0 && pace.spent > 0;
+        lines.push(
+          name + formatMoney(pace.spent) + " of " +
+          formatMoney(pace.budget) + " (" + formatPct(pace.pctUsed) +
+          " used" + (fullyUsed ? " — fully utilized" : "") + ")"
+        );
+        lines.push(pace.overBy > 0
+          ? "Over by " + formatMoney(pace.overBy)
+          : "Remaining " + formatMoney(pace.remaining) +
+            " · safe " + formatMoney(pace.safeDaily) + "/day");
+        lines.push(
+          "Pace: " + formatPct(pace.pctUsed) + " used" +
+          (pace.projected === null
+            ? " · too early to project"
+            : projected)
+        );
+      }
       lines.push("");
     });
   } else {
@@ -4933,8 +5066,18 @@ function alertDeltasForChange(before, after, todayStr) {
 function getSubcategoryStats(subcategory) {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const dashboard = getDashboardStats_(ss);
-  const entry = dashboard[subcategory] || { remaining: 0, quota: "—" };
-  const remaining = entry.remaining;
+  const entry = dashboard[subcategory] ||
+    { remaining: 0, quota: "—", monthlyBudget: null };
+  // With an explicit Monthly Budget, remaining is budget - month
+  // spend and may go negative; the dashboard remaining cell may be
+  // clamped at 0 and would hide the overspend here too.
+  let remaining = entry.remaining;
+  if (entry.monthlyBudget !== null && entry.monthlyBudget !== undefined) {
+    const monthSpent = aggregatePeriod(
+      getTrackerRows_(ss), periodRange("month", todaySg())
+    ).byBucket[subcategory] || 0;
+    remaining = entry.monthlyBudget - monthSpent;
+  }
   const quota = entry.quota;
 
   let quotaText = "";
@@ -5002,7 +5145,9 @@ function getTrackerRows_(ss) {
     }));
 }
 
-// Dashboard remaining/quota per bucket, one read.
+// Dashboard remaining/quota/monthly-budget per bucket, one read.
+// monthlyBudget is null when there is no Monthly Budget column or the
+// cell is blank/non-numeric; an explicit 0 stays 0.
 function getDashboardStats_(ss) {
   const stats = {};
   const dashboardSheet = ss.getSheetByName(DASHBOARD_TAB);
@@ -5017,9 +5162,13 @@ function getDashboardStats_(ss) {
 
   data.forEach(row => {
     if (isValidSubcategory(row[columns.subcategory])) {
+      const monthlyBudget = columns.monthlyBudget >= 0
+        ? parseFloat(row[columns.monthlyBudget])
+        : NaN;
       stats[row[columns.subcategory]] = {
         remaining: parseFloat(row[columns.remaining]) || 0,
-        quota: row[columns.quota]
+        quota: row[columns.quota],
+        monthlyBudget: Number.isFinite(monthlyBudget) ? monthlyBudget : null
       };
     }
   });
@@ -5027,9 +5176,10 @@ function getDashboardStats_(ss) {
   return stats;
 }
 
-// Everything a /budget view needs. Month buckets carry budget
-// (dashboard remaining + month spend), spent and remaining; other
-// views carry period spend. Categories are for the viewed period.
+// Everything a /budget view needs. Month buckets carry the resolved
+// budget state (explicit Monthly Budget when present, else derived,
+// at/over or unknown; see resolveBucketBudget), spent and remaining;
+// other views carry period spend. Categories are for the period.
 function getBudgetData_(view) {
   const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
   const todayStr = todaySg();
@@ -5039,15 +5189,23 @@ function getBudgetData_(view) {
   const dashboard = getDashboardStats_(ss);
 
   const buckets = BUDGET_BUCKET_ORDER.map(name => {
-    const remaining = dashboard[name] ? dashboard[name].remaining : 0;
     const monthSpent = month.byBucket[name] || 0;
+    const resolved = resolveBucketBudget(dashboard[name], monthSpent);
 
     return {
       name: name,
       spent: view === "month" ? monthSpent : period.byBucket[name] || 0,
       monthSpent: monthSpent,
-      remaining: remaining,
-      budget: remaining + monthSpent
+      remaining: resolved.remaining,
+      budget: resolved.budget,
+      budgetKnown: resolved.budgetKnown,
+      budgetSource: resolved.budgetSource,
+      atOrOver: resolved.atOrOver,
+      // Alerts only on a trustworthy budget: explicit, or derived
+      // from a non-zero remaining. At/over and unknown pass 0, which
+      // decideBudgetAlerts skips, rather than alerting off a clamped
+      // dashboard remaining.
+      alertBudget: resolved.budgetKnown ? resolved.budget : 0
     };
   });
 
@@ -5098,7 +5256,7 @@ function collectBudgetAlerts_(deltas) {
       .filter(bucket => positive.indexOf(bucket.name) !== -1)
       .map(bucket => ({
         name: bucket.name,
-        budget: bucket.budget,
+        budget: bucket.alertBudget,
         spentBefore: bucket.monthSpent - deltas[bucket.name],
         spentAfter: bucket.monthSpent
       }));
@@ -5169,7 +5327,15 @@ function buildDailySummaryMessage() {
   const paceLines = budgetData.buckets
     .filter(bucket => bucket.name !== "Variable Investments")
     .map(bucket => {
-      const pace = budgetPace(bucket.budget, bucket.spent, budgetData.todayStr);
+      const pace = budgetPace(
+        bucket.budget, bucket.spent, budgetData.todayStr, bucket
+      );
+      if (bucket.atOrOver) {
+        return escapeHtml(shortBucketName(bucket.name)) + " ≥100% used";
+      }
+      if (!pace.budgetKnown || pace.budget <= 0) {
+        return escapeHtml(shortBucketName(bucket.name)) + " pace n/a";
+      }
       return escapeHtml(shortBucketName(bucket.name)) + " " +
         formatPct(pace.pctUsed) + " used" +
         (pace.projected === null
@@ -5177,8 +5343,8 @@ function buildDailySummaryMessage() {
           : ", projected " + formatMoney(pace.projected));
     });
   const paceText = "📐 <b>Pace:</b> " + paceLines.join(" · ") +
-    " (" + formatPct(budgetPace(1, 0, budgetData.todayStr).elapsedPct) +
-    " of month)\n";
+    " (Month elapsed: " +
+    formatPct(budgetPace(1, 0, budgetData.todayStr).elapsedPct) + ")\n";
 
   return (
     `☀️ <b>Good Morning! Daily Budget Status</b>\n\n` +
