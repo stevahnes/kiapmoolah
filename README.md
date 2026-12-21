@@ -69,10 +69,10 @@ Audit findings and planned improvements are tracked in
    rows never distort a real category). Today/Week/Month/Refresh
    buttons switch views in the same message; the week runs Monday to
    Sunday. Month elapsed is labelled separately from each bucket's
-   percent used. A bucket's monthly budget comes from an explicit
-   `Monthly Budget` column on the dashboard when present (see Sheet
-   layout), so overspend shows as over by $X at over 100% and an
-   exactly-used bucket shows 100% fully utilized. Without that column
+   percent used. A bucket's monthly budget is the dashboard
+   `Allocated Quota` column (see Sheet layout), so overspend shows
+   as over by $X at over 100% and an exactly-used bucket shows 100%
+   fully utilized. Without an allocated/budget column
    the budget is derived as dashboard remaining plus this month's
    tracker spend, which cannot see past a remaining formula clamped
    at 0: such a bucket is labelled at/over budget (≥100%, over amount
@@ -170,21 +170,20 @@ description, bucket, category, payment method, merchant, cadence
 (`TRUE`/`FALSE`), snoozes, recurring ID. Editing it by hand is fine;
 keep names unique and dates as `yyyy-MM-dd`.
 
-Dashboard tab is read positionally: column B holds the bucket name, column E
-the remaining amount for that bucket, and column F a numeric quota value
-(its presence enables the daily-quota line in replies). Keep those columns
-where they are, or update `getSubcategoryStats` to match.
-
-Add one column anywhere on the dashboard with the header exactly
-`Monthly Budget`, and fill in each bucket row's monthly allocation
-(e.g. Needs, Wants and Investments amounts for the month). The header is
-detected by name (`Monthly Budget`, `Budget`, `Allocated` or `Allocation`
-also work; `Daily Quota`/`Daily Budget` stay the daily quota and
-`Budget Remaining` stays remaining). With it, `/budget`, budget alerts and
-remaining amounts use the explicit allocation and can go negative when a
-bucket is overspent. Without it, the bot falls back to deriving the budget
-from remaining plus tracker spend and labels clamped buckets at/over or
-fully utilized/not tracked instead of inventing exact figures.
+Dashboard tab headers (row 1): `Category`, `Subcategory`,
+`Allocated Quota`, `Actual Spent`, `Remaining Balance`,
+`Daily Quota Left`. Columns are detected by precise header name:
+`Subcategory` (not `Category`) is the bucket, `Allocated Quota` is
+the monthly budget (no extra column needed; `Monthly Budget`,
+`Allocated` or `Allocation` also work), `Remaining Balance` is the
+sheet remaining, and `Daily Quota Left` is only the daily quota —
+it never overwrites remaining. Remaining shown is allocated minus
+this month's tracker spend, which should agree with
+`Remaining Balance`. With an allocated column, `/budget`, budget
+alerts and remaining amounts can go negative when a bucket is
+overspent. Without one, the bot falls back to deriving the budget
+from remaining plus tracker spend and labels clamped buckets at/over
+or fully utilized/not tracked instead of inventing exact figures.
 
 ## Setup
 
