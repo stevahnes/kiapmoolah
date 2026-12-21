@@ -3410,7 +3410,7 @@ function validateParsedExpense(parsed, todayStr, options) {
   if (currency && currency !== "SGD") {
     return {
       ok: false,
-      message: "⚠️ That looks like " + currency + ", and I only log SGD. Please resend with the SGD amount."
+      message: "⚠️ That looks like " + escapeHtml(currency) + ", and I only log SGD. Please resend with the SGD amount."
     };
   }
 
@@ -4440,7 +4440,8 @@ function parseEditValue(field, text, todayStr) {
     )[0];
     return match
       ? { ok: true, value: match }
-      : { ok: false, message: "Send one of: " + VALID_CATEGORIES.join(", ") + "." };
+      : { ok: false, message: "Send one of: " +
+          VALID_CATEGORIES.map(escapeHtml).join(", ") + "." };
   }
 
   if (field === "description" || field === "merchant" || field === "paymentMethod") {
@@ -5138,7 +5139,7 @@ function buildHelpMessage() {
     "/summary — remaining budget and daily quota\n" +
     "/recent or /edit — list recent expenses and tap one to edit it\n" +
     "/templates — tap a saved template to log it (manage view deletes)\n" +
-    "/t <name> — log a template by name; sending just the name works too\n" +
+    "/t &lt;name&gt; — log a template by name; sending just the name works too\n" +
     "/again or /repeat — log the most recent expense again today\n" +
     "/recurring — weekly/monthly items I'll prompt you to log at 8am on the due date (manage view pauses/deletes)\n" +
     "/undo — delete the last logged expense\n" +

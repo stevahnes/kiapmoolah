@@ -76,6 +76,7 @@ const {
   recurringLogDate,
   selectDueRecurring,
   buildBudgetMessage,
+  buildHelpMessage,
   decideBudgetAlerts,
   formatBudgetAlerts,
   periodRange,
@@ -147,6 +148,32 @@ test("script parses and exposes its helpers", () => {
 test("escapeHtml escapes HTML metacharacters only", () => {
   assert.equal(escapeHtml("a<b>&c_d*e"), "a&lt;b&gt;&amp;c_d*e");
   assert.equal(escapeHtml(null), "");
+});
+
+
+test("help message is valid Telegram HTML", () => {
+  const help = buildHelpMessage();
+  assert.match(help, /\/t &lt;name&gt;/);
+  assert.doesNotMatch(help, /<name>/);
+  const withoutAllowedTags = help.replace(/<\/?(?:b|i)>/g, "");
+  assert.doesNotMatch(withoutAllowedTags, /<[^>]+>/);
+});
+
+test("dynamic values in HTML messages are escaped", () => {
+  const currency = validateParsedExpense({
+    amount: 5,
+    subcategory: "Variable Monthly Needs",
+    category: "Food & Drink",
+    currency: "<b>USD</b>",
+    confidence: 1,
+    date: "2026-12-20"
+  }, "2026-12-20");
+  assert.match(currency.message, /&lt;B&gt;USD&lt;\/B&gt;/);
+  assert.doesNotMatch(currency.message, /<b>USD<\/b>/);
+
+  const category = parseEditValue("category", "nope", "2026-12-20");
+  assert.match(category.message, /Food &amp; Drink/);
+  assert.doesNotMatch(category.message, /Food & Drink/);
 });
 
 test("formatMoney adds separators and handles negatives", () => {
